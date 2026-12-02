@@ -3931,8 +3931,8 @@ WARNING(associated_type_override_typealias,none,
         (Identifier, const NominalTypeDecl *))
 
 ERROR(requirement_machine_completion_failed,none,
-      "cannot build rewrite system for %select{generic signature|protocol}0; "
-      "%select{%error|rule count|rule length|concrete type nesting|concrete type size|concrete type difference}1 limit exceeded",
+      "cannot build rewrite system for %select{generic signature|protocol|opaque return type|witness matching}0; "
+      "%select{rule count|rule length|concrete type nesting|concrete type size|concrete type difference}1 limit exceeded",
       (unsigned, unsigned))
 NOTE(requirement_machine_completion_rule,none,
      "failed rewrite rule is %0", (StringRef))
@@ -5792,6 +5792,10 @@ ERROR(assignment_lhs_is_apply_expression,none,
       "expression is not assignable: %0", (StringRef))
 ERROR(assignment_lhs_is_immutable_variable,none,
       "cannot assign to value: %0", (StringRef))
+GROUPED_ERROR(nonescaping_function_var, MutableNonEscapingFunction, none,
+              "%0 must be declared with 'let' because it holds a "
+              "non-escaping %select{|'@callable(once)' |'@once' }1function",
+              (const ValueDecl *, unsigned))
 ERROR(assignment_lhs_is_immutable_property,none,
       "cannot assign to property: %0", (StringRef))
 ERROR(assignment_subscript_has_immutable_base,none,
@@ -8334,6 +8338,10 @@ NOTE(change_caller_default_to_match_callee, none,
      (Identifier, StringRef))
 NOTE(silence_default_magic_identifier_mismatch, none,
      "add parentheses to silence this warning", ())
+GROUPED_WARNING(magic_file_path_prefix_mapped, PrefixMappedFilePath, none,
+                "'%0' evaluates to the prefix-mapped path '%1', not the "
+                "original path of the source file",
+                (StringRef, StringRef))
 
 
 //------------------------------------------------------------------------------
