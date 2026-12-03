@@ -463,12 +463,35 @@ public:
     DiagnosticWalker(ClangImporter::Implementation &Impl);
     bool TraverseDecl(clang::Decl *D);
     bool TraverseParmVarDecl(clang::ParmVarDecl *D);
+    // Import diagnostics are never attached to anything in a function body or
+    // constructor initializer, so only walk the signature. This also avoids
+    // deserializing bodies of functions from modules.
+    bool TraverseFunctionDecl(clang::FunctionDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXMethodDecl(clang::CXXMethodDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXConstructorDecl(clang::CXXConstructorDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXDestructorDecl(clang::CXXDestructorDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXConversionDecl(clang::CXXConversionDecl *D) {
+      return traverseFunctionSignature(D);
+    }
+    bool TraverseCXXDeductionGuideDecl(clang::CXXDeductionGuideDecl *D) {
+      return traverseFunctionSignature(D);
+    }
     bool VisitDecl(clang::Decl *D);
     bool VisitMacro(const clang::MacroInfo *MI);
     bool VisitObjCObjectPointerType(clang::ObjCObjectPointerType *T);
     bool VisitType(clang::Type *T);
 
   private:
+    bool traverseFunctionSignature(clang::FunctionDecl *D);
+
     Implementation &Impl;
     clang::SourceLocation TypeReferenceSourceLocation;
   };
@@ -811,8 +834,8 @@ public:
   llvm::DenseMap<const clang::CXXMethodDecl *, const clang::CXXConstructorDecl *>
       foreignReferenceFactoryToOriginalConstructor;
 
-  /// Accessors and operator functions synthesized around an imported function,
-  /// mapped back to it.
+  /// Accessors, operator functions and function template specialization thunks
+  /// synthesized around an imported function, mapped back to it.
   llvm::DenseMap<const ValueDecl *, ValueDecl *> forwardingSources;
 
   /// The C++ methods built by
@@ -1037,8 +1060,8 @@ public:
     forwardingSources[decl] = source;
   }
   /// The declaration \p decl was synthesized around, whether it is a clone of
-  /// a base class member or an accessor or operator built on an imported
-  /// function.
+  /// a base class member, an accessor or operator built on an imported
+  /// function, or a thunk around a function template specialization.
   ValueDecl *getForwardingSource(const ValueDecl *decl) {
     if (auto *source = forwardingSources.lookup(decl))
       return source;
@@ -1742,6 +1765,16 @@ public:
   /// An existing \c @unsafe attribute is upgraded to \c @unsafe(always) when
   /// needed.
   void markUnsafe(ValueDecl *decl, bool always);
+
+  /// Whether \p method looks like a projection out of 'self' that Swift cannot
+  /// check, and is therefore unsafe. This is the '__<name>Unsafe' rename
+  /// heuristic, except that a method returning a non-escapable value is left
+  /// to the lifetime analysis: Swift checks the dependencies of its result.
+  ///
+  /// Returns the heuristic's reason, so a diagnostic can explain it, or nothing
+  /// when the method is not an unchecked projection.
+  std::optional<importer::CxxUnsafetyReason>
+  isUncheckedCxxProjection(const clang::CXXMethodDecl *method);
 
   /// Create a decl with error type and an "unavailable" attribute on it
   /// with the specified message.
@@ -2611,6 +2644,11 @@ bool isSpecialAppKitFunctionKeyProperty(const clang::NamedDecl *decl);
 bool hasSameUnderlyingType(const clang::Type *a,
                            const clang::TemplateTypeParmDecl *b);
 
+/// Map a generic parameter through its environment to the archetype and
+/// return the archetype's existential (upper-bound) type, or a null type
+/// if the parameter cannot be mapped.
+Type getExistentialBoundForParam(GenericEnvironment *env, Type param);
+
 /// Map a `clang::BuiltinType` to its Swift stdlib counterpart as listed in
 /// `BuiltinMappedTypes.def`, if there is one.
 [[nodiscard]] std::optional<StringRef>
@@ -2719,10 +2757,10 @@ static inline Type applyToFunctionType(
 }
 
 inline std::optional<const clang::EnumDecl *>
-findAnonymousEnumForTypedef(const ASTContext &ctx,
+findAnonymousEnumForTypedef(ClangImporter::Implementation &Impl,
                             const clang::TypedefType *typedefType) {
   auto *typedefDecl = typedefType->getDecl();
-  auto *lookupTable = ctx.getClangModuleLoader()->findLookupTable(typedefDecl->getOwningModule());
+  auto *lookupTable = Impl.findLookupTable(typedefDecl->getOwningModule());
 
   auto foundDecls = lookupTable->lookup(
       SerializedSwiftName(typedefDecl->getName()), EffectiveClangContext());
@@ -2743,7 +2781,7 @@ findAnonymousEnumForTypedef(const ASTContext &ctx,
   swiftPrivateName += "__";
   swiftPrivateName += typedefDecl->getName();
   foundDecls = lookupTable->lookup(
-      SerializedSwiftName(ctx.getIdentifier(swiftPrivateName)),
+      SerializedSwiftName(Impl.SwiftContext.getIdentifier(swiftPrivateName)),
       EffectiveClangContext());
 
   auto swiftPrivateFound =
@@ -2784,6 +2822,9 @@ bool hasSwiftAttribute(const clang::Decl *decl, ArrayRef<StringRef> attrs);
 bool hasOwnedValueAttr(const clang::RecordDecl *decl);
 bool hasUnsafeAPIAttr(const clang::Decl *decl);
 bool hasIteratorAPIAttr(const clang::Decl *decl);
+
+/// Whether \p method is imported as a \c mutating Swift method.
+bool isCXXMethodMutating(const clang::CXXMethodDecl *method);
 
 bool hasNonEscapableAttr(const clang::RecordDecl *decl);
 bool hasNonCopyableAttr(const clang::RecordDecl *decl);
