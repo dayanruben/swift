@@ -127,6 +127,17 @@ static bool hasSingletonMetatype(CanType instanceType) {
   return HasSingletonMetatype().visit(instanceType);
 }
 
+bool Lowering::isNoncopyableBoundAsValue(const VarDecl *var) {
+  // The context of a non-escaping noncopyable closure borrows its captures, and
+  // their lifetimes can only be followed through the closure's uses, so the
+  // closure must never be stored to memory.
+  if (!var->isNonEscapingFunction())
+    return false;
+  return var->getInterfaceType()
+      ->castTo<AnyFunctionType>()
+      ->hasCalledAtMostOnceSemantics();
+}
+
 CaptureKind
 TypeConverter::getDeclCaptureKind(CapturedValue capture,
                                   TypeExpansionContext expansion) {
@@ -155,6 +166,10 @@ TypeConverter::getDeclCaptureKind(CapturedValue capture,
   auto props = getTypeProperties(
       contextTy, TypeExpansionContext::noOpaqueTypeArchetypesSubstitution(
                           expansion.getResilienceExpansion()));
+
+  // A noncopyable variable that's bound as a value is captured by value.
+  if (isNoncopyableBoundAsValue(var))
+    return CaptureKind::Constant;
 
   // If this is a noncopyable 'let' constant that is not a shared paramdecl or
   // used by a noescape capture, then we know it is boxed and want to pass it in
@@ -5878,7 +5893,7 @@ CanSILBoxType TypeConverter::getBoxTypeForEnumElement(
   }
 
   // Use the enum's signature for the box type.
-  auto boundEnum = enumType.getRawASTType();
+  auto boundEnum = enumType.getASTType();
 
   // Lower the enum element's argument in the box's context.
   auto eltIntfTy = elt->getPayloadInterfaceType();

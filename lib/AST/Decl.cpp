@@ -472,11 +472,19 @@ void Decl::attachParsedAttrs(DeclAttributes attrs) {
 
 void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                                bool visitFreestandingExpanded,
-                               bool visitExtensions) const {
+                               bool visitExtensions, bool recursive) const {
   auto &ctx = getASTContext();
   auto *mutableThis = const_cast<Decl *>(this);
   SourceManager &sourceMgr = ctx.SourceMgr;
   auto *moduleDecl = getModuleContext();
+
+  auto visit = [&](Decl *aux) {
+    callback(aux);
+    if (recursive) {
+      aux->visitAuxiliaryDecls(callback, visitFreestandingExpanded,
+                               visitExtensions, recursive);
+    }
+  };
 
   auto peerBuffers =
       evaluateOrDefault(ctx.evaluator,
@@ -487,7 +495,7 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
     auto startLoc = sourceMgr.getLocForBufferStart(bufferID);
     auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
     for (auto *peer : sourceFile->getTopLevelDecls()) {
-      callback(peer);
+      visit(peer);
     }
   }
 
@@ -516,14 +524,14 @@ void Decl::visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
         auto startLoc = sourceMgr.getLocForBufferStart(*bufferID);
         auto *sourceFile = moduleDecl->getSourceFileContainingLocation(startLoc);
         for (auto *decl : sourceFile->getTopLevelDecls())
-          callback(decl);
+          visit(decl);
       }
     }
   }
 
   if (visitExtensions) {
     if (auto *NTD = dyn_cast<NominalTypeDecl>(this))
-      NTD->visitAuxiliaryExtensions(callback);
+      NTD->visitAuxiliaryExtensions(visit);
   }
 
   // FIXME: fold VarDecl::visitAuxiliaryVars into this.
@@ -6355,8 +6363,16 @@ bool ValueDecl::isAccessibleFrom(const DeclContext *useDC,
                      [&]() { return getFormalAccess(); });
 }
 
+ModuleDecl *Decl::getModuleContextForImportAccess() const {
+  auto *module = getModuleContext();
+  if (!module->isClangBridgingHeaderImportModule() ||
+      isa_and_nonnull<clang::NamespaceDecl>(getClangDecl()))
+    return module;
+  return getModuleContextForNameLookup();
+}
+
 ImportAccessLevel Decl::getImportAccessFrom(const DeclContext *useDC) const {
-  ModuleDecl *Mod = getModuleContext();
+  ModuleDecl *Mod = getModuleContextForImportAccess();
   if (useDC && useDC->getParentModule() != Mod) {
     if (auto useSF = useDC->getParentSourceFile()) {
       return useSF->getImportAccessLevel(Mod);
@@ -6933,6 +6949,16 @@ GenericTypeDecl::GenericTypeDecl(DeclKind K, DeclContext *DC,
                                  GenericParamList *GenericParams) :
     GenericContext(DeclContextKind::GenericTypeDecl, DC, GenericParams),
     TypeDecl(K, DC, name, nameLoc, inherited) {}
+
+bool GenericTypeDecl::isGenericOrUnboundTypeAlias() const {
+  if (hasGenericParamList())
+    return true;
+
+  if (auto *typeAliasDecl = dyn_cast<TypeAliasDecl>(this))
+    return typeAliasDecl->getUnderlyingType()->is<UnboundGenericType>();
+
+  return false;
+}
 
 TypeAliasDecl::TypeAliasDecl(SourceLoc TypeAliasLoc, SourceLoc EqualLoc,
                              Identifier Name, SourceLoc NameLoc,
@@ -8386,7 +8412,7 @@ ArrayRef<AssociatedTypeDecl *>
 ProtocolDecl::getPrimaryAssociatedTypes() const {
   return evaluateOrDefault(getASTContext().evaluator,
     PrimaryAssociatedTypesRequest{const_cast<ProtocolDecl *>(this)},
-    nullptr);
+    ArrayRef<AssociatedTypeDecl *>());
 }
 
 StringRef ProtocolDecl::getObjCRuntimeName(

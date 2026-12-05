@@ -1063,6 +1063,14 @@ public:
   void
   getModuleContextsForNameLookup(SmallVectorImpl<ModuleDecl *> &modules) const;
 
+  /// Retrieve the module whose import governs access to this declaration.
+  ///
+  /// Members of a Cxx `namespace` reside in the Clang header module, but are
+  /// governed by the import of the Clang module that declares them. A Cxx
+  /// `namespace` can span several Clang modules, so no single import governs
+  /// it, and the result for it is `getModuleContext()`.
+  ModuleDecl *getModuleContextForImportAccess() const;
+
   /// getASTContext - Return the ASTContext that this decl lives in.
   LLVM_READONLY
   ASTContext &getASTContext() const {
@@ -1191,9 +1199,14 @@ public:
   /// will also visit the top-level extensions for any expanded extension
   /// macros. Use this with care since in an ASTWalker it would cause a
   /// non-source-order walk.
+  ///
+  /// When \p recursive is true (`false` by default), the auxiliary
+  /// declarations of each visited auxiliary declaration are visited as well,
+  /// immediately after the auxiliary declaration itself.
   void visitAuxiliaryDecls(AuxiliaryDeclCallback callback,
                            bool visitFreestandingExpanded = true,
-                           bool visitExtensions = false) const;
+                           bool visitExtensions = false,
+                           bool recursive = false) const;
 
   using MacroCallback = llvm::function_ref<void(CustomAttr *, MacroDecl *)>;
 
@@ -3760,6 +3773,13 @@ public:
     return D->getKind() >= DeclKind::First_GenericTypeDecl &&
            D->getKind() <= DeclKind::Last_GenericTypeDecl;
   }
+
+  /// Whether this type has a generic parameter list, or acts like one,
+  /// because it is a TypeAliasDecl whose underlying type is an
+  /// UnboundGenericType.
+  ///
+  /// FIXME: Remove this annoying special case.
+  bool isGenericOrUnboundTypeAlias() const;
 };
 
 /// OpaqueTypeDecl - This is a declaration of an opaque type. The opaque type

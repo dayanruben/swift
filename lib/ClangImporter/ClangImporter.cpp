@@ -55,6 +55,7 @@
 #include "swift/Parse/ParseVersion.h"
 #include "swift/Strings.h"
 #include "swift/Subsystems.h"
+#include "clang/AST/ASTConcept.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
@@ -8560,7 +8561,7 @@ swift::getModuleCachePathFromClang(const clang::CompilerInstance &Clang) {
 static bool diagnoseOptionalReplacementOfNullableTemplateParam(
     ClangImporter::Implementation &impl,
     const clang::FunctionTemplateDecl *func, const SubstitutionMap subst,
-    llvm::function_ref<std::string()> getFuncName) {
+    HeaderLoc diagLoc, llvm::function_ref<std::string()> getFuncName) {
   for (const auto *param : *func->getTemplateParameters()) {
     const auto *typeParam = dyn_cast<clang::TemplateTypeParmDecl>(param);
     if (!typeParam ||
@@ -8596,9 +8597,7 @@ static bool diagnoseOptionalReplacementOfNullableTemplateParam(
                  << "' cannot replace template parameter '"
                  << typeParam->getDeclName()
                  << "', which is declared with a nullability specifier";
-    // TODO: Use the location of the apply here.
-    impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_substitute_cxx_function_template,
+    impl.diagnose(diagLoc, diag::unable_to_substitute_cxx_function_template,
                   getFuncName(), reason);
     return true;
   }
@@ -8607,12 +8606,24 @@ static bool diagnoseOptionalReplacementOfNullableTemplateParam(
 }
 
 clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
-    ASTContext &ctx, clang::FunctionTemplateDecl *func, SubstitutionMap subst) {
+    ASTContext &ctx, clang::FunctionTemplateDecl *func, SubstitutionMap subst,
+    SourceLoc loc) {
   auto getFuncName = [&]() -> std::string {
     std::string funcName;
     llvm::raw_string_ostream funcNameStream(funcName);
     func->printQualifiedName(funcNameStream);
     return funcName;
+  };
+
+  // Diagnose at the reference to the template, or at the template itself if
+  // there is no reference location.
+  auto diagLoc = loc.isValid() ? HeaderLoc(clang::SourceLocation(), loc)
+                               : HeaderLoc(func->getBeginLoc());
+  // When diagnosing at the reference, also point to the template.
+  auto noteTemplate = [&]() {
+    if (loc.isValid())
+      Impl.diagnose(HeaderLoc(func->getLocation()),
+                    diag::cxx_function_template_declared_here, func);
   };
 
   for (auto type : subst.getReplacementTypes()) {
@@ -8626,19 +8637,21 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
         llvm::any_of(funcType->getParams(),
                      [](const auto &param) { return param.isInOut(); });
     if (hasInOutParam) {
-      // TODO: Use the location of the apply here.
       Impl.diagnose(
-          HeaderLoc(func->getBeginLoc()),
+          diagLoc,
           diag::
               unable_to_substitute_cxx_template_argument_with_swift_closure_inout_param,
           getFuncName(), type);
+      noteTemplate();
       return nullptr;
     }
   }
 
-  if (diagnoseOptionalReplacementOfNullableTemplateParam(Impl, func, subst,
-                                                         getFuncName))
+  if (diagnoseOptionalReplacementOfNullableTemplateParam(
+          Impl, func, subst, diagLoc, getFuncName)) {
+    noteTemplate();
     return nullptr;
+  }
 
   SmallVector<clang::TemplateArgument, 4> templateSubst;
   std::unique_ptr<TemplateInstantiationError> error =
@@ -8650,12 +8663,11 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
     llvm::raw_string_ostream failedTypesStrStream(failedTypesStr);
     llvm::interleaveComma(error->failedTypes, failedTypesStrStream);
 
-    // TODO: Use the location of the apply here.
     // TODO: This error message should not reference implementation details.
     // See: https://github.com/apple/swift/pull/33053#discussion_r477003350
-    Impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_convert_generic_swift_types, getFuncName(),
-                  failedTypesStr);
+    Impl.diagnose(diagLoc, diag::unable_to_convert_generic_swift_types,
+                  getFuncName(), failedTypesStr);
+    noteTemplate();
     return nullptr;
   }
 
@@ -8672,12 +8684,45 @@ clang::FunctionDecl *ClangImporter::instantiateCXXFunctionTemplate(
                                       templateParamsStream,
                                       /*IncludeType*/ true);
                           });
-    Impl.diagnose(HeaderLoc(func->getBeginLoc()),
-                  diag::unable_to_substitute_cxx_function_template,
+    Impl.diagnose(diagLoc, diag::unable_to_substitute_cxx_function_template,
                   getFuncName(), templateParams);
+    noteTemplate();
   };
 
   auto &sema = getClangInstance().getSema();
+
+  // Clang checks associated constraints during deduction
+  // ([temp.deduct.general]p5), which Swift bypasses, so check them here.
+  SmallVector<clang::TemplateArgument, 4> canonicalArgs;
+  for (const auto &arg : templateSubst) {
+    auto canonicalArg = func->getASTContext().getCanonicalTemplateArgument(arg);
+    canonicalArgs.push_back(canonicalArg);
+  }
+
+  clang::ConstraintSatisfaction satisfaction;
+  bool checkFailed = sema.CheckFunctionTemplateConstraints(
+      clang::SourceLocation(), func->getCanonicalDecl()->getTemplatedDecl(),
+      canonicalArgs, satisfaction);
+  if (checkFailed) {
+    diagnoseSubstFail();
+    return nullptr;
+  }
+  if (!satisfaction.IsSatisfied) {
+    auto bindingsText = sema.getTemplateArgumentBindingsText(
+        func->getTemplateParameters(), canonicalArgs.data(),
+        canonicalArgs.size());
+    Impl.diagnose(diagLoc,
+                  diag::cxx_function_template_constraints_not_satisfied,
+                  getFuncName(), bindingsText);
+    noteTemplate();
+    // Clang drops notes that follow an ignored diagnostic, and it does not see
+    // the Swift error above. Reset that state so the notes explaining which
+    // constraint failed are emitted.
+    sema.getDiagnostics().setLastDiagnosticIgnored(false);
+    sema.DiagnoseUnsatisfiedConstraint(satisfaction);
+    return nullptr;
+  }
+
   auto *spec = sema.InstantiateFunctionDeclaration(func, templateArgList,
                                                    clang::SourceLocation());
   if (!spec || spec->isInvalidDecl()) {
@@ -9070,9 +9115,8 @@ static ValueDecl *generateThunkForExtraMetatypes(SubstitutionMap subst,
   return thunk;
 }
 
-ConcreteDeclRef
-ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
-                                                    ValueDecl *decl) {
+ConcreteDeclRef ClangImporter::getCXXFunctionTemplateSpecialization(
+    SubstitutionMap subst, ValueDecl *decl, SourceLoc loc) {
   PrettyStackTraceDeclAndSubst trace("specializing", subst, decl);
 
   assert(isa<clang::FunctionTemplateDecl>(decl->getClangDecl()) &&
@@ -9088,7 +9132,7 @@ ClangImporter::getCXXFunctionTemplateSpecialization(SubstitutionMap subst,
       decl->getASTContext(),
       const_cast<clang::FunctionTemplateDecl *>(
           cast<clang::FunctionTemplateDecl>(decl->getClangDecl())),
-      subst);
+      subst, loc);
   if (!newFn)
     return failurePlaceholder();
 
