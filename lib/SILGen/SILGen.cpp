@@ -415,6 +415,10 @@ FuncDecl *SILGenModule::getRunTaskForBridgedAsyncMethod() {
   return lookupConcurrencyIntrinsic(getASTContext(),
                                     "_runTaskForBridgedAsyncMethod");
 }
+FuncDecl *SILGenModule::getRunTaskImmediateForBridgedAsyncMethod() {
+  return lookupConcurrencyIntrinsic(getASTContext(),
+                                    "_runTaskImmediateForBridgedAsyncMethod");
+}
 FuncDecl *SILGenModule::getCheckExpectedExecutor() {
   return lookupConcurrencyIntrinsic(getASTContext(), "_checkExpectedExecutor");
 }
@@ -2438,13 +2442,8 @@ void SILGenModule::emitSourceFile(SourceFile *sf) {
     visit(D);
   }
 
-  for (TypeDecl *TD : sf->getLocalTypeDecls()) {
-    // FIXME: Delayed parsing would prevent these types from being added to
-    //        the module in the first place.
-    if (TD->getDeclContext()->getInnermostSkippedFunctionContext())
-      continue;
+  for (TypeDecl *TD : sf->getLocalTypeDecls())
     visit(TD);
-  }
 
   // If the source file contains an artificial main, emit the implicit
   // top-level code.
