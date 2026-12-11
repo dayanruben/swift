@@ -572,10 +572,9 @@ static const Decl *relatedDeclForAvailabilityFixit(const Decl *D) {
     D = accessor->getStorage();
   }
 
-  auto abiRole = ABIRoleInfo(D);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
+  if (auto *api = ABIRoleInfo(D).getAPICounterpart()) {
     // ABI-only decls can't have @available attributes of their own.
-    D = abiRole.getCounterpart();
+    D = api;
   }
 
   return D->getAbstractSyntaxDeclForAttributes();
@@ -870,7 +869,7 @@ static void fixAvailabilityByAddingVersionCheck(
   // let's point to it's initializer. For example, result builder
   // transform captures expressions into implicit variables.
   if (auto *PB =
-          dyn_cast_or_null<PatternBindingDecl>(NodeToWrap.dyn_cast<Decl *>())) {
+          dyn_cast_or_null<PatternBindingDecl>(dyn_cast<Decl *>(NodeToWrap))) {
     if (PB->isImplicit() && PB->getSingleVar()) {
       if (auto *init = PB->getInit(0))
         NodeToWrap = init;

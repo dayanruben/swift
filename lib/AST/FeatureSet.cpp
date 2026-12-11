@@ -577,6 +577,7 @@ UNINTERESTING_FEATURE(ImportCxxMembersLazily)
 UNINTERESTING_FEATURE(ImportUnsafeCxxMethodsAsAlwaysUnsafe)
 UNINTERESTING_FEATURE(ForeignReferenceTypeInheritance)
 UNINTERESTING_FEATURE(ForeignReferenceTypeSubclassing)
+UNINTERESTING_FEATURE(EmitAllClangModuleInitializers)
 UNINTERESTING_FEATURE(CxxImplementation)
 UNINTERESTING_FEATURE(GenerateBindingsForNoncopyableTypesInCXX)
 UNINTERESTING_FEATURE(CxxExistentialInterop)
@@ -1126,9 +1127,8 @@ FeatureSet swift::getUniqueFeaturesUsed(Decl *decl) {
   Decl *enclosingDecl = decl;
   while (!features.empty()) {
     // If we were in an @abi attribute, collect from the API counterpart.
-    auto abiRole = ABIRoleInfo(enclosingDecl);
-    if (!abiRole.providesAPI() && abiRole.getCounterpart())
-      enclosingDecl = abiRole.getCounterpart();
+    if (auto *api = ABIRoleInfo(enclosingDecl).getAPICounterpart())
+      enclosingDecl = api;
     // Find the next outermost enclosing declaration.
     else if (auto accessor = dyn_cast<AccessorDecl>(enclosingDecl))
       enclosingDecl = accessor->getStorage();

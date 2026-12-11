@@ -883,7 +883,7 @@ BridgedLocation BridgedLocation::getArtificialUnreachableLocation() {
 //===----------------------------------------------------------------------===//
 
 OptionalBridgedDebugScope BridgedDebugScope::getParentScope() const {
-  return {scope->Parent.dyn_cast<const swift::SILDebugScope *>()};
+  return {llvm::dyn_cast<const swift::SILDebugScope *>(scope->Parent)};
 }
 OptionalBridgedDebugScope BridgedDebugScope::getInlinedCallSite() const {
   return {scope->InlinedCallSite};
@@ -1880,15 +1880,6 @@ bool BridgedInstruction::PartialApplyInst_isOnStack() const {
 bool BridgedInstruction::PartialApplyInst_hasUnknownResultIsolation() const {
   return getAs<swift::PartialApplyInst>()->getResultIsolation() ==
          swift::SILFunctionTypeIsolation::forUnknown();
-}
-
-OptionalBridgedInstruction
-BridgedInstruction::PartialApplyInst_getNonEscapingClosureConversion() const {
-  auto *cvt =
-      swift::getNonEscapingClosureConversion(getAs<swift::PartialApplyInst>());
-  if (!cvt)
-    return {nullptr};
-  return {cvt->asSILNode()};
 }
 
 bool BridgedInstruction::PartialApplyInst_isStackAllocationNested() const {

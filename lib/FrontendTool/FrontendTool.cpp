@@ -2321,7 +2321,7 @@ generateIR(const IRGenOptions &IRGenOpts, const TBDGenOptions &TBDOpts,
            ArrayRef<std::string> parallelOutputFilenames,
            ArrayRef<std::string> parallelIROutputFilenames,
            std::optional<llvm::cas::ObjectRef> cacheKeyForJob) {
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     return performIRGeneration(SF, IRGenOpts, TBDOpts, std::move(SM),
                                OutputFilename, PSPs, std::move(CAS),
                                SF->getPrivateDiscriminator().str(), &HashGlobal,
@@ -2396,7 +2396,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
     // Modules with SIB files cannot be validated. This is because SIB files
     // may have serialized hand-crafted SIL definitions that are invisible to
     // TBDGen as it is an AST-only traversal.
-    if (auto *mod = MSF.dyn_cast<ModuleDecl *>()) {
+    if (auto *mod = dyn_cast<ModuleDecl *>(MSF)) {
       bool hasSIB = llvm::any_of(mod->getFiles(), [](const FileUnit *File) -> bool {
         auto SASTF = dyn_cast<SerializedASTFile>(File);
         return SASTF && SASTF->isSIB();
@@ -2443,7 +2443,7 @@ static bool validateTBDIfNeeded(const CompilerInvocation &Invocation,
   // Ignore embedded symbols from external modules for validation to remove
   // noise from e.g. statically-linked libraries.
   Opts.embedSymbolsFromModules.clear();
-  if (auto *SF = MSF.dyn_cast<SourceFile *>()) {
+  if (auto *SF = dyn_cast<SourceFile *>(MSF)) {
     return validateTBD(SF, IRModule, Opts, diagnoseExtraSymbolsInTBD);
   } else {
     return validateTBD(cast<ModuleDecl *>(MSF), IRModule, Opts,
@@ -2523,11 +2523,15 @@ static bool generateCode(CompilerInstance &Instance, StringRef OutputFilename,
                      Instance.getOutputBackend(), Instance.getStatsReporter());
 }
 
-static bool performCompileStepsPostSILGen(
+/// \param OptRecordStreams The streams of the optimization records, if any:
+/// the record of \p SM, followed by the records of the other LLVM modules in
+/// multi-threaded WMO (SILOptions::AuxOptRecordFiles).
+static bool performCompileStepsPostSILGenImpl(
     CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
     ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
     FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
-    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+    ArrayRef<PrimarySpecificPaths> auxPSPs,
+    ArrayRef<llvm::raw_ostream *> OptRecordStreams) {
 
   auto *Stats = Instance.getASTContext().Stats;
   SWIFT_DEFER {
@@ -2543,7 +2547,7 @@ static bool performCompileStepsPostSILGen(
   const IRGenOptions &IRGenOpts = Invocation.getIRGenOptions();
 
   std::optional<BufferIndirectlyCausingDiagnosticRAII> ricd;
-  if (auto *SF = MSF.dyn_cast<SourceFile *>())
+  if (auto *SF = dyn_cast<SourceFile *>(MSF))
     ricd.emplace(*SF);
 
   if (observer)
@@ -2573,7 +2577,9 @@ static bool performCompileStepsPostSILGen(
     return Context.hadError();
   }
 
-  SM->installSILRemarkStreamer();
+  if (!OptRecordStreams.empty())
+    SM->installSILRemarkStreamer(*OptRecordStreams.front(),
+                                 OptRecordStreams.drop_front());
 
   // This is the action to be used to serialize SILModule.
   // It may be invoked multiple times, but it will perform
@@ -2806,6 +2812,60 @@ static bool performCompileStepsPostSILGen(
 
   return generateCode(Instance, OutputFilename, IRModule.getModule(),
                       HashGlobal);
+}
+
+/// Runs the compilation steps after SILGen, writing the optimization records
+/// requested by the options of \p SM.
+///
+/// The SIL optimizer, IRGen and LLVM write to the records until the remarks
+/// are finalized at the end of these steps, so the records are opened before
+/// and closed after them. They are only kept if the steps succeed.
+static bool performCompileStepsPostSILGen(
+    CompilerInstance &Instance, std::unique_ptr<SILModule> SM,
+    ModuleOrSourceFile MSF, const PrimarySpecificPaths &PSPs, int &ReturnValue,
+    FrontendObserver *observer, ArrayRef<const char *> CommandLineArgs,
+    ArrayRef<PrimarySpecificPaths> auxPSPs) {
+  auto &Diags = Instance.getDiags();
+  const auto &SILOpts = SM->getOptions();
+
+  // Open the records through the output backend, so that compilation caching
+  // stores and replays them like the other outputs.
+  SmallVector<llvm::vfs::OutputFile, 1> OptRecords;
+  SmallVector<llvm::raw_ostream *, 1> OptRecordStreams;
+  if (!SILOpts.OptRecordFile.empty()) {
+    SmallVector<StringRef, 1> Paths = {SILOpts.OptRecordFile};
+    Paths.append(SILOpts.AuxOptRecordFiles.begin(),
+                 SILOpts.AuxOptRecordFiles.end());
+    for (StringRef Path : Paths) {
+      auto File = Instance.getOutputBackend().createFile(Path);
+      if (!File) {
+        Diags.diagnose(SourceLoc(), diag::cannot_open_file, Path,
+                       toString(File.takeError()));
+        return true;
+      }
+      OptRecords.push_back(std::move(*File));
+    }
+    for (auto &File : OptRecords)
+      OptRecordStreams.push_back(&File.getOS());
+  }
+
+  bool HadError = performCompileStepsPostSILGenImpl(
+      Instance, std::move(SM), MSF, PSPs, ReturnValue, observer,
+      CommandLineArgs, auxPSPs, OptRecordStreams);
+
+  // The remarks are finalized now, so close the records.
+  for (auto &File : OptRecords) {
+    if (HadError) {
+      consumeError(File.discard());
+      continue;
+    }
+    if (auto Err = File.keep()) {
+      Diags.diagnose(SourceLoc(), diag::error_closing_output, File.getPath(),
+                     toString(std::move(Err)));
+      HadError = true;
+    }
+  }
+  return HadError;
 }
 
 static void emitIndexDataForSourceFile(SourceFile *PrimarySourceFile,

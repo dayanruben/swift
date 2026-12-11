@@ -724,6 +724,20 @@ void importer::getNormalInvocationArguments(
     }
   }
 
+  // The resource directory's parent module map declares the modules the
+  // standard library depends on (SwiftShims, SwiftPlatform, ...). Clang
+  // normally discovers it through the `-isystem <resource-dir>` above, but
+  // not when the client disables implicit modules/module map loading.
+  if (!ctx.CASOpts.HasImmutableFileSystem &&
+      !importerOpts.DirectClangCC1ModuleBuild &&
+      !importerOpts.DisableImplicitClangModules &&
+      implicitModuleMapsDisabled(importerOpts.ExtraArgs)) {
+    if (auto path = getResourceDirModuleMapPath(
+            searchPathOpts, *ctx.SourceMgr.getFileSystem())) {
+      invocationArgStrs.push_back((Twine("-fmodule-map-file=") + *path).str());
+    }
+  }
+
   // Set C language options.
   if (triple.isOSDarwin()) {
     llvm::append_values(invocationArgStrs,
@@ -2122,7 +2136,7 @@ bool ClangImporter::Implementation::importHeader(
 
   // Wrap all Clang imports under a Swift import decl.
   for (auto &Import : BridgeHeaderTopLevelImports) {
-    if (auto *ClangImport = Import.dyn_cast<clang::ImportDecl*>()) {
+    if (auto *ClangImport = dyn_cast<clang::ImportDecl *>(Import)) {
       Import = createImportDecl(SwiftContext, adapter, ClangImport, {});
     }
   }
@@ -4403,12 +4417,12 @@ bool ClangImporter::Implementation::isVisibleClangEntry(
 
 bool ClangImporter::Implementation::isVisibleClangEntry(
     SwiftLookupTable::SingleEntry entry) const {
-  if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (auto clangDecl = dyn_cast_if_present<clang::NamedDecl *>(entry)) {
     return isVisibleClangEntry(clangDecl);
   }
 
   // If it's a macro from a module, check whether the module has been imported.
-  if (auto moduleMacro = entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (auto moduleMacro = dyn_cast_if_present<clang::ModuleMacro *>(entry)) {
     clang::Module *module = moduleMacro->getOwningModule();
     return module->NameVisibility == clang::Module::AllVisible;
   }
@@ -4447,7 +4461,7 @@ ClangModuleUnit::lookupNestedType(Identifier name,
     // If the entry is not visible, skip it.
     if (!owner.isVisibleClangEntry(entry)) continue;
 
-    auto *clangDecl = entry.dyn_cast<clang::NamedDecl *>();
+    auto *clangDecl = dyn_cast<clang::NamedDecl *>(entry);
     if (!clangDecl)
       continue;
 
@@ -4523,7 +4537,7 @@ void ClangImporter::loadExtensions(NominalTypeDecl *nominal,
         // If the entry is not visible, skip it.
         if (!Impl.isVisibleClangEntry(entry)) continue;
 
-        if (auto decl = entry.dyn_cast<clang::NamedDecl *>()) {
+        if (auto decl = dyn_cast<clang::NamedDecl *>(entry)) {
           // Import the context of this declaration, which has the
           // side effect of creating instantiations.
           (void)Impl.importDeclContextOf(decl, effectiveClangContext);
@@ -5454,6 +5468,13 @@ StringRef ClangModuleUnit::getModuleDefiningPath() const {
   if (!clangModule || clangModule->DefinitionLoc.isInvalid())
     return "";
 
+  // A module deserialized from a PCM knows the path of its module map without
+  // resolving DefinitionLoc. Resolving it reads the module map as an input
+  // file of the PCM, which is a hard error if that file no longer exists.
+  const clang::Module *topLevel = clangModule->getTopLevelModule();
+  if (topLevel->IsFromModuleFile && !topLevel->PresumedModuleMapFile.empty())
+    return topLevel->PresumedModuleMapFile;
+
   auto &clangSourceMgr = owner.getClangASTContext().getSourceManager();
   return clangSourceMgr.getFilename(clangModule->DefinitionLoc);
 }
@@ -6005,7 +6026,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
     ValueDecl *decl = nullptr;
     // If it's a Clang declaration, try to import it.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       bool isNamespace = isa<clang::NamespaceDecl>(clangDecl);
       Decl *realDecl =
           importDeclReal(clangDecl->getMostRecentDecl(), CurrentVersion,
@@ -6017,9 +6038,9 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
       if (!decl) continue;
     } else if (!name.isSpecial()) {
       // Try to import a macro.
-      if (auto modMacro = entry.dyn_cast<clang::ModuleMacro *>())
+      if (auto modMacro = dyn_cast<clang::ModuleMacro *>(entry))
         decl = importMacro(name.getBaseIdentifier(), modMacro);
-      else if (auto clangMacro = entry.dyn_cast<clang::MacroInfo *>())
+      else if (auto clangMacro = dyn_cast<clang::MacroInfo *>(entry))
         decl = importMacro(name.getBaseIdentifier(), clangMacro);
       else
         llvm_unreachable("new kind of lookup table entry");
@@ -6072,7 +6093,7 @@ bool ClangImporter::Implementation::lookupValue(SwiftLookupTable &table,
 
     // If we have a declaration and nothing matched so far, try the names used
     // in other versions of Swift.
-    if (auto clangDecl = entry.dyn_cast<clang::NamedDecl *>()) {
+    if (auto clangDecl = dyn_cast<clang::NamedDecl *>(entry)) {
       const clang::NamedDecl *recentClangDecl =
           clangDecl->getMostRecentDecl();
 
@@ -6225,7 +6246,7 @@ void ClangImporter::Implementation::diagnoseMemberValue(
 void ClangImporter::Implementation::diagnoseTargetDirectly(
     ImportDiagnosticTarget target,
     llvm::SmallPtrSetImpl<const clang::Decl *> &visited) {
-  if (const clang::Decl *decl = target.dyn_cast<const clang::Decl *>()) {
+  if (const clang::Decl *decl = dyn_cast<const clang::Decl *>(target)) {
     if (visited.insert(decl).second)
       Walker.TraverseDecl(const_cast<clang::Decl *>(decl));
 
@@ -6240,7 +6261,7 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
       if (*definition && visited.insert(*definition).second)
         Walker.TraverseDecl(const_cast<clang::Decl *>(*definition));
   } else if (const clang::MacroInfo *macro =
-                 target.dyn_cast<const clang::MacroInfo *>()) {
+                 dyn_cast<const clang::MacroInfo *>(target)) {
     Walker.VisitMacro(macro);
   }
 }
@@ -6248,14 +6269,13 @@ void ClangImporter::Implementation::diagnoseTargetDirectly(
 ImportDiagnosticTarget
 ClangImporter::Implementation::importDiagnosticTargetFromLookupTableEntry(
     SwiftLookupTable::SingleEntry entry) {
-  if (clang::NamedDecl *decl = entry.dyn_cast<clang::NamedDecl *>()) {
+  if (clang::NamedDecl *decl = dyn_cast<clang::NamedDecl *>(entry)) {
     return decl;
   }
-  if (const clang::MacroInfo *macro = entry.dyn_cast<clang::MacroInfo *>()) {
+  if (const clang::MacroInfo *macro = dyn_cast<clang::MacroInfo *>(entry)) {
     return macro;
   }
-  if (const clang::ModuleMacro *macro =
-          entry.dyn_cast<clang::ModuleMacro *>()) {
+  if (const clang::ModuleMacro *macro = dyn_cast<clang::ModuleMacro *>(entry)) {
     return macro->getMacroInfo();
   }
   llvm_unreachable("SwiftLookupTable::Single entry must be a NamedDecl, "
@@ -6279,7 +6299,7 @@ bool ClangImporter::Implementation::emitDiagnosticsForTarget(
   for (const auto &entry : llvm::reverse(diags)) {
     clang::SourceLocation loc = entry.loc.isValid() ? entry.loc : fallbackLoc;
     HeaderLoc hdrLoc(loc);
-    if (const auto *declTarget = target.dyn_cast<const clang::Decl *>()) {
+    if (const auto *declTarget = dyn_cast<const clang::Decl *>(target)) {
       if (const auto *func = llvm::dyn_cast<clang::FunctionDecl>(declTarget)) {
         if (func->isTemplateInstantiation()) {
           if (const auto *pattern = func->getTemplateInstantiationPattern()) {
@@ -6817,7 +6837,7 @@ getCalledBaseCxxMethod(ClangImporter &importer, const FuncDecl *baseMember) {
   if (body->getElements().empty())
     return nullptr;
   ReturnStmt *returnStmt = dyn_cast_or_null<ReturnStmt>(
-      body->getElements().front().dyn_cast<Stmt *>());
+      dyn_cast<Stmt *>(body->getElements().front()));
   if (!returnStmt)
     return nullptr;
   Expr *returnExpr = returnStmt->getResult();
@@ -7821,6 +7841,20 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
 
   ASTContext &ctx = func->getASTContext();
 
+  // This runs inside ObjCInterfaceAndImplementationRequest(func). Reading a
+  // deserialized `func`'s location from its .swiftsourceinfo would cause a
+  // request cycle (#95237):
+  //
+  //   ObjCInterfaceAndImplementationRequest(func)
+  //   -> lookupRelatedFuncs(func)
+  //   -> func->getLoc(), which looks `func` up in the .swiftsourceinfo by USR
+  //   -> func's USR, which for an `@implementation` function comes from
+  //      getImplementedObjCDecl()
+  //   -> ObjCInterfaceAndImplementationRequest(func)
+  //
+  // The lookups below don't need a location in another module's sources.
+  SourceLoc loc = func->getLoc(/*SerializedOK=*/false);
+
   // Also look up the C++ name if it differs from the Swift one, or, for a free
   // operator, its Swift spelling.
   DeclName foreignName;
@@ -7840,7 +7874,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                          NLFlags::IgnoreMissingImports};
     auto doLookup = [&](DeclName name) {
       SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), func->getLoc(),
+      ty->lookupQualified({ty}, DeclNameRef(name), loc,
                           (NLFlags::QualifiedDefault) | options, found);
       for (ValueDecl *vd : found) {
         // Qualified lookup matches members by base name only, so a compound
@@ -7889,8 +7923,8 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
         UnqualifiedLookupFlags::IgnoreAccessControl;
     auto doLookup = [&](DeclName name) {
       UnqualifiedLookupDescriptor descriptor(
-          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(),
-          func->getLoc(), options);
+          DeclNameRef(ctx, Identifier(), name), func->getDeclContext(), loc,
+          options);
       auto lookup = evaluateOrDefault(ctx.evaluator,
                                       UnqualifiedLookupRequest{descriptor}, {});
       for (const auto &result : lookup) {
@@ -8014,9 +8048,19 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (!resultFunc)
       continue;
 
-    // Remap _SwiftifyImport wrapper back to clang import
-    if (safeImplEnabled && resultFunc->isInMacroExpansionFromClangHeader() &&
-        resultFunc->getLoc().isValid()) {
+    // Remap _SwiftifyImport wrapper back to clang import.
+    //
+    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
+    // cycle. For a result loaded from a `.swiftmodule`, it might read the
+    // location from a `.swiftsourceinfo` file, which can cause the cycle
+    // described in lookupRelatedFuncs (#95237). The guard checks for a location
+    // without reading the `.swiftsourceinfo`, so it skips such results. That's
+    // fine: each compilation generates its own Swiftify wrappers for the C
+    // declarations it imports, so a result loaded from a .swiftmodule is never
+    // a wrapper.
+    if (safeImplEnabled &&
+        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
+        resultFunc->isInMacroExpansionFromClangHeader()) {
       const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
           ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
       if (GSI && GSI->macroName == "_SwiftifyImport") {
@@ -8124,10 +8168,8 @@ llvm::TinyPtrVector<Decl *> Decl::getAllImplementedObjCDecls() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto interfaceDecls =
-        abiRole.getCounterpart()->getAllImplementedObjCDecls();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto interfaceDecls = api->getAllImplementedObjCDecls();
 
     // Map the APIs back to their ABI counterparts (often a no-op)
     for (auto &interfaceDecl : interfaceDecls) {
@@ -8165,9 +8207,8 @@ Decl *Decl::getObjCImplementationDecl() const {
 
   // ABI-only attributes don't have an `@implementation`, so query the API
   // counterpart and map the results back to ABI decls.
-  auto abiRole = ABIRoleInfo(this);
-  if (!abiRole.providesAPI() && abiRole.getCounterpart()) {
-    auto implDecl = abiRole.getCounterpart()->getObjCImplementationDecl();
+  if (auto *api = ABIRoleInfo(this).getAPICounterpart()) {
+    auto implDecl = api->getObjCImplementationDecl();
     return ABIRoleInfo(implDecl).getCounterpart();
   }
 

@@ -950,7 +950,7 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
     if (u.isNull())
       return;
 
-    if (auto *SRI = u.dyn_cast<StrongRetainInst *>()) {
+    if (auto *SRI = dyn_cast<StrongRetainInst *>(u)) {
       callbacks.deleteInst(SRI);
       return;
     }
@@ -963,7 +963,7 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
   if (u.isNull())
     return;
 
-  if (auto *rvi = u.dyn_cast<RetainValueInst *>()) {
+  if (auto *rvi = dyn_cast<RetainValueInst *>(u)) {
     callbacks.deleteInst(rvi);
     return;
   }
@@ -1334,6 +1334,7 @@ static bool hasLexicalMove(SingleValueInstruction *value) {
       if (mvi->isLexical() || hasLexicalMove(mvi))
         return true;
     } else if (isa<ConvertFunctionInst>(user) ||
+               isa<ConvertEscapeToNoEscapeInst>(user) ||
                (isa<MarkDependenceInst>(user) &&
                 use->getOperandNumber() == MarkDependenceInst::Dependent)) {
       if (hasLexicalMove(cast<SingleValueInstruction>(user)))
@@ -1376,6 +1377,7 @@ collectUsesOfConsumedClosure(SingleValueInstruction *value,
       if (!allowDestroys)
         return false;
     } else if (isa<MoveValueInst>(user) || isa<ConvertFunctionInst>(user) ||
+               isa<ConvertEscapeToNoEscapeInst>(user) ||
                (isa<MarkDependenceInst>(user) &&
                 use->getOperandNumber() == MarkDependenceInst::Dependent)) {
       if (!collectUsesOfConsumedClosure(cast<SingleValueInstruction>(user),

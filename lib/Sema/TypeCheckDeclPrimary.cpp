@@ -221,7 +221,7 @@ static void checkInheritanceClause(
   const ExtensionDecl *ext = nullptr;
   const TypeDecl *typeDecl = nullptr;
   const Decl *decl;
-  if ((ext = declUnion.dyn_cast<const ExtensionDecl *>())) {
+  if ((ext = dyn_cast<const ExtensionDecl *>(declUnion))) {
     decl = ext;
 
     // Protocol extensions can only have an inheritance clause
@@ -2869,10 +2869,13 @@ public:
     
     checkForEmptyOptionSet(VD);
 
-    // Now check all the accessors.
-    VD->visitEmittedAccessors([&](AccessorDecl *accessor) {
-      visit(accessor);
-    });
+    // Now check all the accessors. ABI-only storage has only implicit
+    // accessors, which are never emitted, so there is nothing to check.
+    if (ABIRoleInfo(VD).providesAPI()) {
+      VD->visitEmittedAccessors([&](AccessorDecl *accessor) {
+        visit(accessor);
+      });
+    }
 
     // If this var decl is a no implicit copy varDecl, error if its type is a
     // move only type. No implicit copy is redundant.
@@ -3279,10 +3282,13 @@ public:
       }
     }
 
-    // Now check all the accessors.
-    SD->visitEmittedAccessors([&](AccessorDecl *accessor) {
-      visit(accessor);
-    });
+    // Now check all the accessors. ABI-only storage has only implicit
+    // accessors, which are never emitted, so there is nothing to check.
+    if (ABIRoleInfo(SD).providesAPI()) {
+      SD->visitEmittedAccessors([&](AccessorDecl *accessor) {
+        visit(accessor);
+      });
+    }
   }
 
   void visitTypeAliasDecl(TypeAliasDecl *TAD) {
