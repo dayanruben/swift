@@ -527,7 +527,7 @@ static inline bool isPCHFilenameExtension(StringRef path) {
 
 /// Disables the IO sandbox for running the Clang driver, which is not
 /// sandboxed, as in clang. A direct cc1 module build only runs the driver to
-/// compute the code generation options for -clang-target.
+/// compute the target options for -clang-target.
 static llvm::sys::sandbox::ScopedSetting
 bypassSandboxForClangDriver(const ASTContext &ctx) {
   ASSERT((!ctx.ClangImporterOpts.DirectClangCC1ModuleBuild ||
@@ -1771,6 +1771,12 @@ std::unique_ptr<ClangImporter> ClangImporter::create(
         ctx, instance.getVirtualFileSystemPtr(), /*forCodeGen=*/true);
     if (!swiftTargetClangInvocation)
       return nullptr;
+    // In direct cc1 mode, ExtraArgs are cc1 arguments and are not passed to
+    // the driver building this invocation. Take the CodeGen options from the
+    // cc1 arguments so options such as '-Xcc -O2' still apply.
+    if (importerOpts.DirectClangCC1ModuleBuild)
+      swiftTargetClangInvocation->getCodeGenOpts() =
+          importer->Impl.Invocation->getCodeGenOpts();
   }
   importer->Impl.configureOptionsForCodeGen(clangDiags, IRGenOpts,
                                             swiftTargetClangInvocation.get());
@@ -3092,8 +3098,27 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
   case PlatformKind::macCatalyst:
   case PlatformKind::macCatalystApplicationExtension:
-    // ClangImporter does not yet support macCatalyst.
-    return false;
+    if (major == 13) {
+      // When synthesizing a "maccatalyst" availability attribute from an
+      // "ios" availability attribute, clang implicitly clamps
+      // the versions to 13.1. Unfortunately, since Swift checks for iOS 7
+      // as the deprecation version at which declarations should become
+      // unavailable, this causes declarations which should be treated
+      // as unavailable to be treated as deprecated under macCatalyst.
+      // To handle this, look for a clang iOS attribute indicating that
+      // the declaration was deprecated on iOS 7 or earlier. If found,
+      // treat the declaration as unavailable.
+      for (auto *attr : clangDecl->specific_attrs<clang::AvailabilityAttr>()) {
+        if (attr->getPlatform()->getName() != "ios")
+          continue;
+        llvm::VersionTuple iOSVersion = attr->getDeprecated();
+        if (iOSVersion.empty())
+          continue;
+        if (iOSVersion.getMajor() <= 7)
+          return true;
+      }
+    }
+    return major <= 7;
 
   case PlatformKind::watchOS:
   case PlatformKind::watchOSApplicationExtension:
@@ -7635,6 +7660,10 @@ static ValueDecl *cloneBaseMemberDecl(ClangImporter::Implementation &Impl,
   }
 
   if (auto var = dyn_cast<VarDecl>(decl)) {
+    // If the type of the base failed to import, bail.
+    if (var->isInvalid())
+      return nullptr;
+
     auto oldContext = var->getDeclContext();
     auto oldTypeDecl = oldContext->getSelfNominalTypeDecl();
     // FIXME: this is a workaround for rdar://128013193
@@ -9955,7 +9984,7 @@ CxxValueSemanticsKind
 importer::getCxxValueSemanticsKind(const clang::Type *type,
                                    ClangImporter::Implementation &Impl) {
   return evaluateOrDefault(Impl.SwiftContext.evaluator,
-                           CxxValueSemantics({type, &Impl}), {});
+                           CxxValueSemantics({type}), {});
 }
 
 /// Recursively checks that there are no pointers in any fields or base classes.
@@ -10123,9 +10152,17 @@ CxxRecordAsSwiftType::evaluate(Evaluator &evaluator,
   return nullptr;
 }
 
-CxxValueSemanticsKind
-CxxValueSemantics::evaluate(Evaluator &evaluator,
-                            CxxValueSemanticsDescriptor desc) const {
+/// The shared implementation of CxxValueSemantics and
+/// diagnoseCxxValueSemantics.
+///
+/// Without \p importerImpl, the traversal stops as soon as the answer is
+/// settled. With it, the traversal visits every type the answer depends on and
+/// emits the diagnostics for each, so that none is skipped because the answer
+/// was settled first.
+static CxxValueSemanticsKind
+computeCxxValueSemantics(Evaluator &evaluator, const clang::Type *type,
+                         ClangImporter::Implementation *importerImpl,
+                         bool diagnoseAll = false) {
 
   // A C++ type can be imported to Swift as Copyable or ~Copyable.
   // We assume a type can be imported as Copyable unless:
@@ -10136,8 +10173,10 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   // - It is one of the STL types in `getSTLConditionalParams`, and at least one
   // of its revelant types is ~Copyable
 
-  const auto *type = desc.type->getUnqualifiedDesugaredType();
-  auto *importerImpl = desc.importerImpl;
+  ASSERT((!diagnoseAll || importerImpl) &&
+         "cannot emit diagnostics without importerImpl");
+
+  type = type->getUnqualifiedDesugaredType();
 
   using DeclToCheck = llvm::PointerIntPair<const clang::RecordDecl *, 1, bool>;
 
@@ -10176,6 +10215,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
   maybePushToStack(type, false);
 
   bool hasUnknown = false;
+  bool hasMoveOnly = false;
 
   while (!stack.empty()) {
     auto [recordDecl, isBase] = stack.back();
@@ -10188,8 +10228,7 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       auto conditionalParams = getConditionalCopyableAttrParams(recordDecl);
 
       if (!STLParams.empty() || !conditionalParams.empty()) {
-        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl) &&
-            importerImpl) {
+        if (isa<clang::ClassTemplateSpecializationDecl>(recordDecl)) {
           hasUnknown |= checkConditionalParams<CxxValueSemanticsKind>(
               recordDecl, importerImpl, STLParams, conditionalParams,
               maybePushToStack);
@@ -10200,8 +10239,11 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
 
     const auto cxxRecordDecl = dyn_cast<clang::CXXRecordDecl>(recordDecl);
     if (!cxxRecordDecl || !recordDecl->isCompleteDefinition()) {
-      if (isExplicitlyNonCopyable)
-        return CxxValueSemanticsKind::MoveOnly;
+      if (isExplicitlyNonCopyable) {
+        hasMoveOnly = true;
+        if (!diagnoseAll)
+          return CxxValueSemanticsKind::MoveOnly;
+      }
       continue;
     }
 
@@ -10243,8 +10285,8 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
     bool isDestructible = hasDestroyTypeOperations(cxxRecordDecl, isBase);
 
     if (!isDestructible || (!isCopyable && !isMovable)) {
-      if (hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl) &&
-          importerImpl)
+      if (diagnoseAll &&
+          hasConstructorWithUnsupportedDefaultArgs(cxxRecordDecl))
         importerImpl->addImportDiagnostic(
             cxxRecordDecl, Diagnostic(diag::record_unsupported_default_args),
             cxxRecordDecl->getLocation());
@@ -10252,20 +10294,41 @@ CxxValueSemantics::evaluate(Evaluator &evaluator,
       continue;
     }
 
-    if (isExplicitlyNonCopyable && isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isExplicitlyNonCopyable && isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     if (isCopyable)
       continue;
 
-    if (isMovable)
-      return CxxValueSemanticsKind::MoveOnly;
+    if (isMovable) {
+      hasMoveOnly = true;
+      if (!diagnoseAll)
+        return CxxValueSemanticsKind::MoveOnly;
+      continue;
+    }
 
     llvm_unreachable("Could not classify C++ type.");
   }
 
+  if (hasMoveOnly)
+    return CxxValueSemanticsKind::MoveOnly;
   return hasUnknown ? CxxValueSemanticsKind::Unknown
                     : CxxValueSemanticsKind::Copyable;
+}
+
+CxxValueSemanticsKind
+CxxValueSemantics::evaluate(Evaluator &evaluator,
+                            CxxValueSemanticsDescriptor desc) const {
+  return computeCxxValueSemantics(evaluator, desc.type, /*importerImpl=*/nullptr);
+}
+
+void importer::diagnoseCxxValueSemantics(const clang::Type *type,
+                                         ClangImporter::Implementation &Impl) {
+  computeCxxValueSemantics(Impl.SwiftContext.evaluator, type, &Impl, true);
 }
 
 void swift::simple_display(llvm::raw_ostream &out,

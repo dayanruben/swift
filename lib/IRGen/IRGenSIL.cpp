@@ -32,6 +32,7 @@
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/ExternalUnion.h"
 #include "swift/Basic/Range.h"
+#include "swift/ClangImporter/ClangImporter.h"
 #include "swift/IRGen/GenericRequirement.h"
 #include "swift/IRGen/Linking.h"
 #include "swift/SIL/ApplySite.h"
@@ -53,6 +54,8 @@
 #include "swift/SIL/TerminatorUtils.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclObjC.h"
+#include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGen/CodeGenABITypes.h"
 #include "llvm/ADT/MapVector.h"
@@ -880,8 +883,7 @@ public:
   /// Check if \p Val can be stored into \p Alloca, and emit some diagnostic
   /// info if it can't.
   bool canAllocaStoreValue(Address Alloca, llvm::Value *Val,
-                           SILDebugVariable VarInfo,
-                           const SILDebugScope *Scope) {
+                           SILDebugVariable VarInfo) {
     bool canStore = Alloca.getElementType() == Val->getType();
     if (canStore)
       return true;
@@ -892,7 +894,7 @@ public:
                  << "Previous shadow copy into " << VarInfo.Name
                  << " in the same scope!\n"
                  << "Scope:\n";
-    Scope->print(getSILModule());
+    VarInfo.Scope->print(getSILModule());
     return false;
   }
 #endif
@@ -971,12 +973,11 @@ public:
   }
 
   /// Unconditionally emit a stack shadow copy of an \c llvm::Value.
-  Address emitShadowCopy(llvm::Value *Storage, const SILDebugScope *Scope,
-                         SILDebugVariable VarInfo,
+  Address emitShadowCopy(llvm::Value *Storage, SILDebugVariable VarInfo,
                          std::optional<Alignment> _Align, bool Init,
                          bool WasMoved) {
     auto Align = _Align.value_or(IGM.getPointerAlignment());
-    auto &Alloca = ShadowStackSlots[getShadowStackSlotKey(Scope, VarInfo)];
+    auto &Alloca = ShadowStackSlots[getShadowStackSlotKey(VarInfo)];
 
     if (!Alloca.isValid())
       Alloca = createAlloca(Storage->getType(), Align, VarInfo.Name + ".debug");
@@ -996,13 +997,14 @@ public:
     if (Storage->stripPointerCasts()->getType() == Alloca.getElementType())
       Storage = Storage->stripPointerCasts();
 
-    assert(canAllocaStoreValue(Address, Storage, VarInfo, Scope) &&
+    assert(canAllocaStoreValue(Address, Storage, VarInfo) &&
            "bad scope?");
 
     if (Init) {
       // Zero init our bare allocation.
       zeroInit(cast<llvm::AllocaInst>(Alloca.getAddress()));
-      ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
+      ArtificialLocation AutoRestore(VarInfo.Scope, IGM.DebugInfo.get(),
+                                     Builder);
       // But store into the address with maybe bitcast.
       Builder.CreateStore(Storage, Address.getAddress(), Align);
     }
@@ -1015,9 +1017,8 @@ public:
     return Alloca;
   }
 
-  /// Return the key of the shadow-copy slot for \p VarInfo in \p Scope.
-  static StackSlotKey getShadowStackSlotKey(const SILDebugScope *Scope,
-                                            const SILDebugVariable &VarInfo) {
+  /// Return the key of the shadow-copy slot for \p VarInfo.
+  static StackSlotKey getShadowStackSlotKey(const SILDebugVariable &VarInfo) {
     llvm::SmallVector<uint64_t, 4> Fragment;
     // getFragmentPart() returns a temporary. Bind it to a local so the
     // elements we iterate over stay alive for the whole loop.
@@ -1040,7 +1041,7 @@ public:
         break;
       }
     }
-    return {VarInfo.ArgNo, Scope, VarInfo.Name, std::move(Fragment)};
+    return {VarInfo.ArgNo, VarInfo.Scope, VarInfo.Name, std::move(Fragment)};
   }
 
   bool shouldShadowVariable(SILDebugVariable varInfo, bool isAnonymous) {
@@ -1072,12 +1073,12 @@ public:
   /// shadow copies, we lose the precise lifetime.
   llvm::Value *
   emitShadowCopyIfNeeded(llvm::Value *Storage, llvm::Type *StorageType,
-                         const SILDebugScope *Scope, SILDebugVariable VarInfo,
-                         bool IsAnonymous, bool WasMoved,
+                         SILDebugVariable VarInfo, bool IsAnonymous,
+                         bool WasMoved,
                          SILDebugInfoExpression *ExprToExtend = nullptr,
                          std::optional<Alignment> Align = std::nullopt) {
     // Mark the shadow copy code as compiler-generated.
-    ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
+    ArtificialLocation AutoRestore(VarInfo.Scope, IGM.DebugInfo.get(), Builder);
 
     // Never emit shadow copies when optimizing, or if already on the stack.  No
     // debug info is emitted for refcounts either
@@ -1103,7 +1104,7 @@ public:
     // Fragment} and reuse one alloca, so a differently-typed store cannot fit
     // it; keep the existing shadow copy instead. rdar://181840734
     auto existingSlot =
-        ShadowStackSlots.find(getShadowStackSlotKey(Scope, VarInfo));
+        ShadowStackSlots.find(getShadowStackSlotKey(VarInfo));
     if (!WasMoved && existingSlot != ShadowStackSlots.end() &&
         existingSlot->second.getElementType() != Storage->getType() &&
         existingSlot->second.getElementType() !=
@@ -1112,7 +1113,7 @@ public:
     }
 
     // Emit a shadow copy.
-    auto shadow = emitShadowCopy(Storage, Scope, VarInfo, Align, true, WasMoved)
+    auto shadow = emitShadowCopy(Storage, VarInfo, Align, true, WasMoved)
                       .getAddress();
 
     // The shadow copy adds an extra layer of indirection.
@@ -1137,23 +1138,21 @@ public:
   /// \c llvm::Value.
   llvm::Value *emitShadowCopyIfNeeded(Address Storage,
                                       llvm::Type *StorageType,
-                                      const SILDebugScope *Scope,
                                       SILDebugVariable VarInfo,
                                       bool IsAnonymous, bool WasMoved,
                                       SILDebugInfoExpression *ExprToExtend = nullptr) {
-    return emitShadowCopyIfNeeded(Storage.getAddress(), StorageType, Scope,
+    return emitShadowCopyIfNeeded(Storage.getAddress(), StorageType,
                                   VarInfo, IsAnonymous, WasMoved,
                                   ExprToExtend, Storage.getAlignment());
   }
 
   /// Like \c emitShadowCopyIfNeeded() but takes an exploded value.
-  void emitShadowCopyIfNeeded(SILValue &SILVal, const SILDebugScope *Scope,
-                              SILDebugVariable VarInfo, bool IsAnonymous,
-                              bool WasMoved,
+  void emitShadowCopyIfNeeded(SILValue &SILVal, SILDebugVariable VarInfo,
+                              bool IsAnonymous, bool WasMoved,
                               llvm::SmallVectorImpl<llvm::Value *> &copy,
                               SILDebugInfoExpression *ExprToExtend = nullptr) {
     // Mark the shadow copy code as compiler-generated.
-    ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
+    ArtificialLocation AutoRestore(VarInfo.Scope, IGM.DebugInfo.get(), Builder);
     Explosion e = getLoweredExplosion(SILVal);
 
     // Only do this at -O0.
@@ -1182,13 +1181,12 @@ public:
     if (e.size() == 1) {
       auto &ti = getTypeInfo(SILVal->getType());
       copy.push_back(emitShadowCopyIfNeeded(e.claimNext(), ti.getStorageType(),
-                                            Scope, VarInfo,
-                                            IsAnonymous, WasMoved,
+                                            VarInfo, IsAnonymous, WasMoved,
                                             ExprToExtend));
       return;
     }
 
-    auto &Alloca = ShadowStackSlots[getShadowStackSlotKey(Scope, VarInfo)];
+    auto &Alloca = ShadowStackSlots[getShadowStackSlotKey(VarInfo)];
     if (Alloca.isValid()) {
       (void)e.claimAll();
       // Async functions use the value of the artificial address.
@@ -1225,7 +1223,8 @@ public:
     llvm::raw_svector_ostream(Buf) << "$pack_count_" << Position;
     auto Name = IGM.Context.getIdentifier(Buf.str());
     SILDebugVariable Var(Name.str(), true, 0);
-    Shape = emitShadowCopyIfNeeded(Shape, nullptr, getDebugScope(), Var, false,
+    Var.Scope = getDebugScope();
+    Shape = emitShadowCopyIfNeeded(Shape, nullptr, Var, false,
                                    false /*was move*/);
     if (IGM.DebugInfo)
       IGM.DebugInfo->emitPackCountParameter(*this, Shape, Var);
@@ -3441,6 +3440,28 @@ void IRGenSILFunction::visitFunctionRefBaseInst(FunctionRefBaseInst *i) {
     value = fnPtr;
     secondaryValue = nullptr;
   }
+  // For ObjC direct methods with precondition thunks enabled, resolve to
+  // the thunk instead of the true implementation. The thunk performs nil
+  // receiver checks (and class realization for class methods) before
+  // tail-calling the implementation.
+  if (auto *clangDecl = fn->getClangDecl()) {
+    if (auto *objcMethodDecl = dyn_cast<clang::ObjCMethodDecl>(clangDecl)) {
+      swift::ClangImporter *CI =
+          static_cast<ClangImporter *>(IGM.Context.getClangModuleLoader());
+      if (objcMethodDecl->isDirectMethod() &&
+          CI->getCodeGenOpts().ObjCDirectPreconditionThunk) {
+        const auto *cd = objcMethodDecl->getClassInterface();
+        bool receiverCanBeNull = true;
+        bool classObjectCanBeUnrealized = objcMethodDecl->isClassMethod();
+        llvm::Function *thunkFn =
+            clang::CodeGen::getObjCDirectMethodCallee(
+                IGM.getClangCGM(), objcMethodDecl, cd, receiverCanBeNull,
+                classObjectCanBeUnrealized);
+        value = thunkFn;
+      }
+    }
+  }
+
   FunctionPointer fp =
       FunctionPointer::forDirect(fpKind, value, secondaryValue, sig, useSignature);
   // Update the foreign no-throw information if needed.
@@ -6414,8 +6435,8 @@ void IRGenSILFunction::emitErrorResultVar(CanSILFunctionType FnTy,
   auto Var = DbgValue->getVarInfo();
   assert(Var && "error result without debug info");
   auto Storage =
-      emitShadowCopyIfNeeded(ErrorResultSlot.getAddress(), nullptr, getDebugScope(),
-                             *Var, false, false /*was move*/, &Var->DIExpr);
+      emitShadowCopyIfNeeded(ErrorResultSlot.getAddress(), nullptr, *Var, false,
+                             false /*was move*/, &Var->DIExpr);
   if (!IGM.DebugInfo)
     return;
   // The error result slot is an alloca storing a pointer to the error.
@@ -6588,8 +6609,7 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
         {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
 
     Copy.emplace_back(emitShadowCopyIfNeeded(
-        Storage, TI.getStorageType(),
-        VarInfo.Scope, VarInfo, IsAnonymous,
+        Storage, TI.getStorageType(), VarInfo, IsAnonymous,
         i->usesMoveableValueDebugInfo(), &VarInfo.DIExpr));
   } else if (SILVal->getType().isAddress()) {
     auto &TI = getTypeInfo(SILVal->getType());
@@ -6597,11 +6617,10 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
     auto *Storage = Addr.getAddress();
 
     Copy.emplace_back(emitShadowCopyIfNeeded(
-        Storage, TI.getStorageType(),
-        VarInfo.Scope, VarInfo, IsAnonymous,
+        Storage, TI.getStorageType(), VarInfo, IsAnonymous,
         i->usesMoveableValueDebugInfo(), &VarInfo.DIExpr));
   } else {
-    emitShadowCopyIfNeeded(SILVal, VarInfo.Scope, VarInfo, IsAnonymous,
+    emitShadowCopyIfNeeded(SILVal, VarInfo, IsAnonymous,
                            i->usesMoveableValueDebugInfo(), Copy,
                            &VarInfo.DIExpr);
   }
@@ -7125,7 +7144,7 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
     if (auto *Alloca = dyn_cast<llvm::AllocaInst>(addr))
       if (!Alloca->isStaticAlloca()) {
         // Store the address of the dynamic alloca on the stack.
-        addr = emitShadowCopy(addr, DS, *VarInfo, IGM.getPointerAlignment(),
+        addr = emitShadowCopy(addr, *VarInfo, IGM.getPointerAlignment(),
                               /*init*/ true, i->usesMoveableValueDebugInfo())
                    .getAddress();
         // This adds a layer of indirection to the debug variable.
@@ -7473,7 +7492,6 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
   auto &ti = getTypeInfo(SILTy);
   auto Storage =
       emitShadowCopyIfNeeded(boxWithAddr.getAddressPointer(), ti.getStorageType(),
-                             VarInfo->Scope,
                              *VarInfo, IsAnonymous, false /*was moved*/,
                              &VarInfo->DIExpr);
 
