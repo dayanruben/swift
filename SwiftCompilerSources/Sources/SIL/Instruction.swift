@@ -307,7 +307,7 @@ private struct FindPointerOrGlobalWalker : AddressUseDefWalker {
   func rootDef(address: Value, path: UnusedWalkingPath) -> WalkResult {
     let accessBase = AccessBase(baseAddress: address)
     switch accessBase {
-    case .box, .stack, .class, .tail, .argument, .yield, .storeBorrow, .index:
+    case .box, .stack, .class, .tail, .argument, .valueToAddress, .yield, .storeBorrow, .index:
       return .continueWalk
     case .global, .pointer, .borrowMutateAccessor, .unidentified:
       return .abortWalk
@@ -645,6 +645,10 @@ final public class DiagnoseInst : Instruction, UnaryInstruction {
     /// The marked address holds `self` in a derived class initializer, which may be used before `super.init`
     /// initializes its superclass part.
     case missingSuperInit
+    
+    /// The marked address was left partially initialized with an active
+    /// deinit.
+    case partiallyInitializedDeinit
   }
 
   public var kind: DiagnoseKind { DiagnoseKind(rawValue: bridged.Diagnose_getKind())! }

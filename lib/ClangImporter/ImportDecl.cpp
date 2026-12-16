@@ -703,18 +703,15 @@ ClangImporter::Implementation::getAvailabilityFloor(Decl *decl) {
   auto *clangDecl = dyn_cast_or_null<clang::NamedDecl>(decl->getClangDecl());
   ASSERT((!clangDecl ||
           getNeededCArrayCounterpart(clangDecl) == CArrayProjection::Modern ||
-          decl->getAttrs().hasAttribute<CArrayProjectionAttr>()) &&
+          getFormalCArrayProjection(decl)) &&
          "getAvailabilityFloor() before registerCArrayProjections()");
 
   auto availability = AvailabilityRange::alwaysAvailable();
 
   // If this is a modern projection, it must be no more available than
   // `InlineArray`.
-  if (auto cArrayAttr = decl->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-    if (cArrayAttr->getProjection() == CArrayProjection::Modern) {
-      availability.intersectWith(SwiftContext.getInlineArrayAvailability());
-    }
-  }
+  if (getFormalCArrayProjection(decl) == CArrayProjection::Modern)
+    availability.intersectWith(SwiftContext.getInlineArrayAvailability());
 
   if (auto valueDecl = dyn_cast<ValueDecl>(decl)) {
     auto protoInfo = getProtocolInfo(*this, valueDecl);
@@ -1229,22 +1226,19 @@ importer::getNeededCArrayCounterpart(const clang::NamedDecl *decl) {
 
 Decl *ClangImporter::Implementation::forEachCArrayProjectionImpl(
     const clang::NamedDecl *decl, ImportNameVersion version,
-    llvm::function_ref<Decl *(ImportNameVersion)> importVersion,
-    bool addAlternate) {
+    llvm::function_ref<Decl *(ImportNameVersion)> importVersion) {
   auto modernDecl = forEachCArrayProjectionImpl(
       getNeededCArrayCounterpart(decl),
       [&](CArrayProjection projection) -> Decl * {
         return importVersion(version.withCArrayProjection(projection));
-      },
-      addAlternate);
+      });
 
   return getDeclForCArrayProjection(modernDecl, version.getCArrayProjection());
 }
 
 Decl *ClangImporter::Implementation::forEachCArrayProjectionImpl(
     CArrayProjection neededCounterpartProjection,
-    llvm::function_ref<Decl *(CArrayProjection)> importProjection,
-    bool addAlternate) {
+    llvm::function_ref<Decl *(CArrayProjection)> importProjection) {
   Decl *modernDecl = importProjection(CArrayProjection::Modern);
   if (!modernDecl || neededCounterpartProjection == CArrayProjection::Modern)
     return modernDecl;
@@ -1255,7 +1249,7 @@ Decl *ClangImporter::Implementation::forEachCArrayProjectionImpl(
   Decl *counterpartDecl = importProjection(neededCounterpartProjection);
 
   SwiftDeclSynthesizer(*this).registerCArrayProjections(
-      modernDecl, counterpartDecl, addAlternate, neededCounterpartProjection);
+      modernDecl, counterpartDecl, neededCounterpartProjection);
   return modernDecl;
 }
 
@@ -1394,8 +1388,8 @@ namespace {
 
       // Filter out `var`s which don't match the C array projection we're
       // currently trying to import.
-      if (auto *attr = var->getAttrs().getAttribute<CArrayProjectionAttr>())
-        if (attr->getProjection() != projection)
+      if (auto varProjection = getFormalCArrayProjection(var))
+        if (*varProjection != projection)
           continue;
 
       // If the selectors of the getter match in Objective-C, we have a
@@ -3171,12 +3165,19 @@ namespace {
       }
       Impl.cacheImportedDecl(canonicalKey, result, /*isComplete=*/false);
       SWIFT_DEFER { Impl.markImportedDeclComplete(canonicalKey); };
+      auto &recordInfo = Impl.getRecordInfo(decl);
+      ASSERT((!recordInfo.nominal || recordInfo.nominal == result) &&
+             "imported one Clang record as two Swift types");
+      recordInfo.nominal = result;
       // We've written a partial entry into ImportedDecls so that nested
       // member imports (especially those that recurse into us via
       // VisitRecordDecl) can find this StructDecl/ClassDecl instead of
       // looping. If we later decide to bail out and return nullptr, we need to
-      // erase the partial entry.
-      auto eraseCacheOnBailOut = [&] { Impl.eraseImportedDecl(canonicalKey); };
+      // erase the partial entry, and anything recorded for it.
+      auto eraseCacheOnBailOut = [&] {
+        Impl.eraseImportedDecl(canonicalKey);
+        Impl.resetRecordInfo(decl);
+      };
 
       if (getCxxValueSemanticsKind(declTy, Impl) !=
           CxxValueSemanticsKind::Copyable) {
@@ -3346,8 +3347,8 @@ namespace {
           continue;
         }
 
-        // Constructors (and their C array counterparts, which are recorded as
-        // alternate decls) are looked up lazily; see lookupClangConstructors().
+        // Constructors (and their C array counterparts) are looked up lazily;
+        // see lookupClangConstructors().
         if (isa<FuncDecl, ConstructorDecl>(member))
           continue;
 
@@ -3390,49 +3391,44 @@ namespace {
 
       bool hasReferenceableFields = !members.empty();
       for (auto member : members) {
-        auto cArrayAttr = member->getAttrs()
-                              .getAttribute<CArrayProjectionAttr>();
+        bool hasCArrays = getFormalCArrayProjection(member).has_value();
 
         // Indirect fields don't affect the signature of a memberwise init.
         bool isIndirectField =
             isa<clang::IndirectFieldDecl>(member->getClangDecl());
 
-        if (!cArrayAttr) {
+        if (!hasCArrays) {
           legacyMembers.push_back(member);
-        } else if (auto *legacyMember = importer::getDeclForCArrayProjection(
-                       member, CArrayProjection::Legacy)) {
+        } else if (isModernOnlyCArrayProjection(member)) {
+          // No legacy projection, so we can't make a parameter for this member.
+          // We'll have to zero-initialize it instead.
+          if (!isIndirectField)
+            hasModernOnlyMember = true;
+        } else {
+          auto *legacyMember =
+              getDeclForCArrayProjection(member, CArrayProjection::Legacy);
+          ASSERT(legacyMember && "member with C arrays has no legacy "
+                                 "projection but isn't modern-only");
           legacyMembers.push_back(legacyMember);
           if (!isIndirectField)
             needsLegacyMemberwiseCtor = true;
-        } else if (!isIndirectField) {
-          // No legacy projection, so we can't make a parameter for this member.
-          // We'll have to zero-initialize it instead.
-          hasModernOnlyMember = true;
         }
 
         auto nd = cast<clang::NamedDecl>(member->getClangDecl());
-        // Bitfields are imported as computed properties with Clang-generated
-        // accessors.
-        bool isBitField = false;
-        if (auto field = dyn_cast<clang::FieldDecl>(nd)) {
-          if (field->isBitField()) {
-            // We can't represent this struct completely in SIL anymore,
-            // but we're still able to define a memberwise initializer.
-            hasUnreferenceableStorage = true;
-            isBitField = true;
-
-            synthesizer.makeBitFieldAccessors(
-                const_cast<clang::RecordDecl *>(decl), result,
-                const_cast<clang::FieldDecl *>(field), member);
-          }
-        }
+        // Bitfields are imported as computed properties, so we can't represent
+        // this struct completely in SIL anymore, but we're still able to define
+        // a memberwise initializer.
+        auto *field = dyn_cast<clang::FieldDecl>(nd);
+        bool isBitField = field && field->isBitField();
+        if (isBitField)
+          hasUnreferenceableStorage = true;
 
         if (!isa<clang::IndirectFieldDecl>(nd) && decl->isUnion() &&
                 !isBitField) {
           // Create labeled initializers for unions that take one of the
           // fields, which only initializes the data for that field.
           auto valueCtor = Impl.forEachCArrayProjection(
-              cArrayAttr != nullptr,
+              hasCArrays,
               [&](CArrayProjection projection) -> ConstructorDecl * {
             auto correctMember = getDeclForCArrayProjection(member, projection);
             if (!correctMember || projection == CArrayProjection::HiddenStorage)
@@ -3442,7 +3438,7 @@ namespace {
                 result, correctMember,
                 {ValueConstructorFlags::WantParamNames,
                  ValueConstructorFlags::WantBody},
-                Impl.getMaxAccessLevel(projection, cArrayAttr != nullptr));
+                Impl.getMaxAccessLevel(projection, hasCArrays));
 
             if (isNonEscapable)
               markReturnsUnsafeNonescapable(valueCtor);
@@ -3461,10 +3457,9 @@ namespace {
         // somehow translate unnamed contexts so that `SwiftLookupTable::lookup`
         // can find members in unnamed contexts.
         if (!decl->hasNameForLinkage()) {
-          result->addMemberToLookupTable(member);
-          if (auto *legacyMember =
-                  importer::getDeclForCounterpartCArrayProjection(member))
-            result->addMemberToLookupTable(legacyMember);
+          for (auto projection : getDeclsForAllCArrayProjections(member)) {
+            result->addMemberToLookupTable(projection);
+          }
         }
       }
 
@@ -5019,20 +5014,16 @@ namespace {
     // Inject lifetime annotations selectively for some STL types so we can use
     // unsafeAddress to avoid copies.
     bool inferSelfDependence(const clang::FunctionDecl *decl,
-                             AbstractFunctionDecl *result, size_t returnIdx) {
+                             AbstractFunctionDecl *result) {
       const auto *method = dyn_cast<clang::CXXMethodDecl>(decl);
       if (!method)
         return false;
       if (isSmartPointerDereference(method)) {
-        SmallVector<LifetimeDependenceInfo, 1> lifetimeDependencies;
-        SmallBitVector dependenciesOfRet(returnIdx);
-        dependenciesOfRet[result->getSelfIndex()] = true;
-        lifetimeDependencies.emplace_back(
-            nullptr, IndexSubset::get(Impl.SwiftContext, dependenciesOfRet),
-            returnIdx, LifetimeFlags().withAnnotated());
+        // The result is a reference, imported as an Escapable pointer, so
+        // record no dependency on it; this also prevents inference.
         Impl.SwiftContext.evaluator.cacheOutput(
             LifetimeDependenceInfoRequest{result},
-            Impl.SwiftContext.AllocateCopy(lifetimeDependencies));
+            ArrayRef<LifetimeDependenceInfo>());
         Impl.returnsSelfDependentValue.insert(result);
         return true;
       }
@@ -5041,17 +5032,13 @@ namespace {
 
     static bool isReturnDependsOnSelf(
         AbstractFunctionDecl *f,
-        const ArrayRef<LifetimeDependenceInfo> &lifetimeDeps) {
+        const std::optional<LifetimeDependenceInfo> &resultDependence) {
       if (isa<ConstructorDecl>(f) || !f->getImportAsMemberStatus().isInstance())
         return false;
-      for (auto dependence : lifetimeDeps) {
-        auto returnIdx = f->getParameters()->size() + !isa<ConstructorDecl>(f);
-        if (!dependence.hasInheritLifetimeParamIndices() &&
-            dependence.hasScopeLifetimeParamIndices() &&
-            dependence.getTargetIndex() == returnIdx)
-          return dependence.getScopeIndices()->contains(f->getSelfIndex());
-      }
-      return false;
+      return resultDependence &&
+             !resultDependence->hasInheritLifetimeParamIndices() &&
+             resultDependence->hasScopeLifetimeParamIndices() &&
+             resultDependence->getScopeIndices()->contains(f->getSelfIndex());
     }
 
     void addLifetimeDependencies(const clang::FunctionDecl *decl,
@@ -5100,7 +5087,7 @@ namespace {
 
       auto returnIdx = result->getLifetimeDependenceResultIndex();
 
-      if (inferSelfDependence(decl, result, returnIdx) ||
+      if (inferSelfDependence(decl, result) ||
           inferStdOptionalConstructorDependence(Impl, decl, result, returnIdx))
         return;
 
@@ -5354,7 +5341,9 @@ namespace {
               toIndexSubset(depIndices.inheritIndices),
               toIndexSubset(depIndices.scopeIndices), idx,
               LifetimeFlags().withAnnotated(depIndices.annotated));
-        if (resultDependence)
+        // Swift drops dependencies on Escapable results, so do not record one
+        // (e.g. for std::span's constructors).
+        if (resultDependence && !isEscapable(resultTypeForEscapability))
           lifetimeDependencies.push_back(*resultDependence);
         Impl.SwiftContext.evaluator.cacheOutput(
             LifetimeDependenceInfoRequest{result},
@@ -5404,7 +5393,7 @@ namespace {
 
       Impl.diagnoseTargetDirectly(decl);
 
-      if (isReturnDependsOnSelf(result, lifetimeDependencies)) {
+      if (isReturnDependsOnSelf(result, resultDependence)) {
         Impl.returnsSelfDependentValue.insert(result);
       }
     }
@@ -5825,10 +5814,14 @@ namespace {
       ClangImporter::Implementation::recordImplicitUnwrapForDecl(
           result, importedType.isImplicitlyUnwrapped());
 
-      // Union fields should only be available indirectly via a computed
-      // property. Since the union is made of all of the fields at once, this
-      // is a trivial accessor that casts self to the correct field type.
-      if (decl->getParent()->isUnion() && !decl->isBitField()) {
+      if (decl->isBitField()) {
+        // Bitfields are imported as computed properties.
+        synthesizer.makeBitFieldAccessors(cast<NominalTypeDecl>(dc), result);
+      } else if (decl->getParent()->isUnion()) {
+        // Union fields should only be available indirectly via a computed
+        // property. Since the union is made of all of the fields at once,
+        // this is a trivial accessor that casts self to the correct field
+        // type.
         synthesizer.makeUnionFieldAccessors(cast<NominalTypeDecl>(dc), result);
 
         // Union accessors are always unsafe.
@@ -7468,13 +7461,10 @@ namespace {
 
       // The original's other projection (if it has one) is also redeclared. A
       // setter for it has to be imported as that projection.
-      auto *counterpart =
-          importer::getDeclForCounterpartCArrayProjection(original);
+      auto *counterpart = getDeclForCounterpartCArrayProjection(original);
       if (counterpart) {
-        auto *attr =
-            counterpart->getAttrs().getAttribute<CArrayProjectionAttr>();
-        auto counterpartVersion =
-            getVersion().withCArrayProjection(attr->getProjection());
+        auto counterpartVersion = getVersion().withCArrayProjection(
+            getEffectiveCArrayProjection(counterpart));
         llvm::SaveAndRestore<ImportNameVersion>
             saveVersion(version, counterpartVersion);
         counterpartSetter = applyPropertyRedeclaration(counterpart, redecl);
@@ -7482,10 +7472,8 @@ namespace {
 
       // The property was registered before it had this setter, so register it
       // now, and only then import its attributes.
-      if (auto *attr =
-              original->getAttrs().getAttribute<CArrayProjectionAttr>()) {
-        bool originalIsModern =
-            attr->getProjection() == CArrayProjection::Modern;
+      if (auto originalProjection = getFormalCArrayProjection(original)) {
+        bool originalIsModern = *originalProjection == CArrayProjection::Modern;
         auto *modernSetter =
             originalIsModern ? originalSetter : counterpartSetter;
         auto *legacySetter =
@@ -8953,10 +8941,7 @@ ConstructorDecl *SwiftDeclConverter::importConstructor(
     }
 
     // If the C array projection doesn't match, this is a different constructor.
-    auto ctorCArrayProjection = CArrayProjection::Modern;
-    if (auto cArrayAttr = ctor->getAttrs().getAttribute<CArrayProjectionAttr>())
-      ctorCArrayProjection = cArrayAttr->getProjection();
-    if (ctorCArrayProjection != getCArrayProjection())
+    if (getEffectiveCArrayProjection(ctor) != getCArrayProjection())
       continue;
 
     // If the existing constructor has a less-desirable kind, mark
@@ -9287,9 +9272,8 @@ SwiftDeclConverter::importSubscript(Decl *decl,
               continue;
 
             // C array projection (if any) must match.
-            if (auto *attr =
-                    afd->getAttrs().getAttribute<CArrayProjectionAttr>())
-              if (attr->getProjection() != getCArrayProjection())
+            if (auto afdProjection = getFormalCArrayProjection(afd))
+              if (*afdProjection != getCArrayProjection())
                 continue;
 
             return afd;
@@ -9735,10 +9719,8 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
 
       // Ignore legacy projections for now; `importMirroredDecl()` will create a
       // legacy projection for the modern mirror.
-      if (auto *cArrayAttr =
-              member->getAttrs().getAttribute<CArrayProjectionAttr>())
-        if (cArrayAttr->getProjection() != CArrayProjection::Modern)
-          return;
+      if (getEffectiveCArrayProjection(member) != CArrayProjection::Modern)
+        return;
 
       if (auto prop = dyn_cast<VarDecl>(member)) {
         auto objcProp =
@@ -9776,11 +9758,10 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
         if (auto imported =
                 Impl.importMirroredDecl(objcProp, dc,
                                         getVersionWithoutProjection(), proto)) {
-          members.push_back(imported);
-          if (auto *legacy =
-                  importer::getDeclForCounterpartCArrayProjection(imported))
-            if (legacy->getDeclContext() == dc)
-              members.push_back(legacy);
+          for (auto projection : getDeclsForAllCArrayProjections(imported)) {
+            if (projection == imported || projection->getDeclContext() == dc)
+              members.push_back(projection);
+          }
           // FIXME: We should mirror properties of the root class onto the
           // metatype.
         }
@@ -9922,11 +9903,17 @@ void addCompletionHandlerAttribute(Decl *asyncImport,
     return;
 
   for (auto *member : members) {
-    if (member == asyncImport)
-      continue;
-
     auto afd = dyn_cast<AbstractFunctionDecl>(member);
     if (!afd)
+      continue;
+
+    // `afd`'s attribute should point to a decl with its C array projection.
+    auto *asyncProjection = getDeclForCArrayProjectionMatching(asyncFunc, afd);
+    if (!asyncProjection)
+      continue;
+
+    // Don't give `afd` an attribute that points back to itself.
+    if (asyncProjection == afd)
       continue;
 
     // Skip if the method already carries a rename pointing at its async
@@ -9954,7 +9941,7 @@ void addCompletionHandlerAttribute(Decl *asyncImport,
         /*Implicit=*/true,
         /*SPI=*/false);
 
-    afd->setRenamedDecl(attr, asyncFunc);
+    afd->setRenamedDecl(attr, asyncProjection);
     afd->addAttribute(attr);
   }
 }
@@ -9970,8 +9957,7 @@ static void importImplicitConstructorAttributes(
     const clang::ObjCMethodDecl *objcMethod, ConstructorDecl *ctor,
     const clang::ObjCInterfaceDecl *curObjCClass) {
   impl.importAttributes(objcMethod, ctor, curObjCClass);
-  if (auto *counterpart =
-          importer::getDeclForCounterpartCArrayProjection(ctor))
+  if (auto *counterpart = getDeclForCounterpartCArrayProjection(ctor))
     impl.importAttributes(objcMethod, counterpart, curObjCClass);
 }
 
@@ -10025,11 +10011,7 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
       if (imported) {
         importImplicitConstructorAttributes(Impl, objcMethod, imported,
                                             /*curObjCClass=*/nullptr);
-        members.push_back(imported);
-        for (auto alternate : Impl.getAlternateDecls(imported)) {
-          if (imported->getDeclContext() == alternate->getDeclContext())
-            members.push_back(alternate);
-        }
+        llvm::append_range(members, getDeclsForAllCArrayProjections(imported));
       }
       continue;
     }
@@ -10043,13 +10025,18 @@ void SwiftDeclConverter::importNonOverriddenMirroredMethods(DeclContext *dc,
                                     proto)) {
       size_t start = members.size();
 
-      members.push_back(imported);
+      for (auto *importedProjection :
+               getDeclsForAllCArrayProjections(imported)) {
+        members.push_back(importedProjection);
 
-      for (auto alternate : Impl.getAlternateDecls(imported)) {
-        if (imported->getDeclContext() == alternate->getDeclContext())
-          members.push_back(alternate);
+        for (auto alternate : Impl.getAlternateDecls(importedProjection)) {
+          if (imported->getDeclContext() == alternate->getDeclContext())
+            members.push_back(alternate);
+        }
       }
 
+      // addCompletionHandler will handle both projections as long as we
+      // describe one of them to it.
       if (isAsync) {
         asyncImports[objcMethod] = imported;
       } else {
@@ -10103,10 +10090,8 @@ void SwiftDeclConverter::importInheritedConstructors(
 
     // Ignore legacy projections for now; we will create a legacy projection out
     // of the modern inherited constructor later in the function.
-    if (auto *cArrayAttr =
-            ctor->getAttrs().getAttribute<CArrayProjectionAttr>())
-      if (cArrayAttr->getProjection() != CArrayProjection::Modern)
-        continue;
+    if (getEffectiveCArrayProjection(ctor) != CArrayProjection::Modern)
+      continue;
 
     // Don't inherit (non-convenience) factory initializers.
     // Note that convenience factories return instancetype and can be
@@ -10919,15 +10904,26 @@ void ClangImporter::Implementation::applyAvailabilityFloor(Decl *decl) {
   applyAvailableAttribute(decl, getAvailabilityFloor(decl));
 }
 
+static bool isImplicitStorageFromAccessor(Decl *mappedDecl) {
+  // All (imported) subscripts are implicitly created from accessors.
+  if (isa<SubscriptDecl>(mappedDecl))
+    return true;
+
+  // Variables created from an imported function (or function pair).
+  return isa<VarDecl>(mappedDecl) &&
+            isa_and_nonnull<clang::FunctionDecl>(mappedDecl->getClangDecl());
+}
+
 /// Import Clang attributes as Swift attributes.
 void ClangImporter::Implementation::importAttributes(
     const clang::NamedDecl *ClangDecl,
     Decl *MappedDecl,
     const clang::ObjCContainerDecl *NewContext)
 {
-  // Subscripts are special-cased since there isn't a 1:1 mapping
-  // from its accessor(s) to the subscript declaration.
-  if (isa<SubscriptDecl>(MappedDecl)) {
+  // If a variable or subscript is synthesized from accessors, there isn't a
+  // single source of attributes for it. Just apply the minimum availability and
+  // let the accessors carry anything more specific.
+  if (isImplicitStorageFromAccessor(MappedDecl)) {
     applyAvailabilityFloor(MappedDecl);
     return;
   }
@@ -11329,42 +11325,56 @@ static void canonicalizeVersionedSwiftAttributes(
     mutableDecl->addAttr(attr->getAdditionalAttr());
 }
 
+/// Finalize \p result , any related accessors or storage decls, and any
+/// alternates.
 static void finalizeImportedDecl(ClangImporter::Implementation &impl,
                                  const clang::NamedDecl *ClangDecl,
-                                 Decl *result,
-                                 llvm::SmallPtrSetImpl<Decl *> &finalized) {
-  // An accessor can also be the declaration we're importing, so only do this
-  // once.
-  if (!finalized.insert(result).second)
-    return;
+                                 Decl *result);
+
+static void finalizeDeclAndAlternates(ClangImporter::Implementation &impl,
+                                      const clang::NamedDecl *ClangDecl,
+                                      Decl *result,
+                                      AbstractStorageDecl *storage) {
   impl.importAttributes(ClangDecl, result);
 
-  // Both callers have `getAlternateDecls()` loops; the fact that we have to
-  // walk accessors and storage here anyway means that we aren't registering
-  // alternates correctly.
-  // FIXME: Actually fix this instead of papering over it.
-
-  if (auto *storage = dyn_cast<AbstractStorageDecl>(result))
-    for (auto *accessor : storage->getAllAccessors())
-      if (auto *clangAccessor =
-              dyn_cast_or_null<clang::NamedDecl>(accessor->getClangDecl()))
-        finalizeImportedDecl(impl, clangAccessor, accessor, finalized);
-
-  // Handles implicit properties formed from import-as-member functions.
-  if (auto *accessor = dyn_cast<AccessorDecl>(result)) {
-    if (!isa_and_nonnull<clang::FunctionDecl>(accessor->getClangDecl()))
-      return;
-
-    auto *storage = accessor->getStorage();
-    auto *getter = storage->getParsedAccessor(AccessorKind::Get);
-    if (!getter || getter == accessor)
-      return;
-
-    finalizeImportedDecl(impl, cast<clang::NamedDecl>(getter->getClangDecl()),
-                         getter, finalized);
-    if (finalized.insert(storage).second)
-      impl.applyAvailabilityFloor(storage);
+  for (auto alternate : impl.getAlternateDecls(result)) {
+    // Don't re-finalize the storage even if it's an alternate of an accessor;
+    // the caller will do that.
+    if (alternate != storage)
+      finalizeImportedDecl(impl, ClangDecl, alternate);
   }
+}
+
+static void finalizeImportedDecl(ClangImporter::Implementation &impl,
+                                 const clang::NamedDecl *ClangDecl,
+                                 Decl *result) {
+  // In some situations, the initial call to this function will pass an
+  // `AbstractStorageDecl`; in others, it will pass an `AccessorDecl`. In all
+  // such cases, we want to finalize *all* of the accessors *and* the storage.
+  // Start by detecting if there's storage.
+  auto storage = dyn_cast<AbstractStorageDecl>(result);
+  if (auto *accessor = dyn_cast<AccessorDecl>(result)) {
+    storage = accessor->getStorage();
+  }
+
+  // There wasn't? Just finalize the exact decl we were passed.
+  if (!storage) {
+    finalizeDeclAndAlternates(impl, ClangDecl, result, /*storage=*/nullptr);
+    return;
+  }
+
+  // Finalize the storage first, then all of the accessors. Storage imported
+  // through a using declaration may not have a Clang node of its own.
+  auto *storageClangDecl =
+      dyn_cast_or_null<clang::NamedDecl>(storage->getClangDecl());
+  finalizeDeclAndAlternates(impl, storageClangDecl ? storageClangDecl
+                                                   : ClangDecl,
+                            storage, storage);
+
+  for (auto *accessor : storage->getAllAccessors())
+    if (auto *clangAccessor =
+            dyn_cast_or_null<clang::NamedDecl>(accessor->getClangDecl()))
+      finalizeDeclAndAlternates(impl, clangAccessor, accessor, storage);
 }
 
 Decl *
@@ -11436,8 +11446,7 @@ ClangImporter::Implementation::importDeclImpl(const clang::NamedDecl *ClangDecl,
           if (v == version)
             HadForwardDeclaration = converter.hadForwardDeclaration();
           return imported;
-        },
-        /*addAlternate=*/true);
+        });
   }
   if (!Result && version == CurrentVersion) {
     // If we couldn't import this Objective-C entity, determine
@@ -11485,13 +11494,9 @@ ClangImporter::Implementation::importDeclImpl(const clang::NamedDecl *ClangDecl,
 
   // Finalize the imported declaration. This happens after the C array
   // projections are registered, which is what `importAttributes()` needs.
-  // A legacy projection is finalized as an alternate of its modern projection.
   if (Result) {
-    llvm::SmallPtrSet<Decl *, 4> finalized;
-    finalizeImportedDecl(*this, ClangDecl, Result, finalized);
-
-    for (auto alternate : getAlternateDecls(Result))
-      finalizeImportedDecl(*this, ClangDecl, alternate, finalized);
+    for (auto *resultProjection : getDeclsForAllCArrayProjections(Result))
+      finalizeImportedDecl(*this, ClangDecl, resultProjection);
   }
 
 #ifndef NDEBUG
@@ -11722,22 +11727,20 @@ Decl *ClangImporter::Implementation::importDeclAndCacheImpl(
     bool cachedDifferentDecl = Result != Cached;
 
     // Make sure all the C array projections are recorded.
-    if (Result && version.getCArrayProjection() == CArrayProjection::Modern &&
-        Result->getAttrs().hasAttribute<CArrayProjectionAttr>()) {
+    if (version.getCArrayProjection() == CArrayProjection::Modern &&
+        getFormalCArrayProjection(Result)) {
       cacheImportedDeclIfAbsent(
           getImportedDeclsKey(
               ClangDecl,
               version.withCArrayProjection(CArrayProjection::Legacy),
               UseCanonicalDecl),
-          importer::getDeclForCArrayProjection(Result,
-                                               CArrayProjection::Legacy));
+          getDeclForCArrayProjection(Result, CArrayProjection::Legacy));
       cacheImportedDeclIfAbsent(
           getImportedDeclsKey(
               ClangDecl,
               version.withCArrayProjection(CArrayProjection::HiddenStorage),
               UseCanonicalDecl),
-          importer::getDeclForCArrayProjection(
-              Result, CArrayProjection::HiddenStorage));
+          getDeclForCArrayProjection(Result, CArrayProjection::HiddenStorage));
     }
 
     if (CONDITIONAL_ASSERT_enabled() && cachedDifferentDecl) {
@@ -11814,22 +11817,23 @@ ClangImporter::Implementation::importMirroredDecl(const clang::NamedDecl *decl,
   if (result) {
     assert(result->getClangDecl() && result->getClangDecl() == canon);
 
-    llvm::SmallPtrSet<Decl *, 4> finalized;
     auto updateMirroredDecl = [&](Decl *result) {
       result->setImplicit();
       if (auto VD = dyn_cast<ValueDecl>(result)) {
         VD->setSynthesized();
       }
-
-      // Map the Clang attributes onto Swift attributes.
-      finalizeImportedDecl(*this, decl, result, finalized);
     };
 
-    updateMirroredDecl(result);
+    for (auto *resultProjection : getDeclsForAllCArrayProjections(result)) {
+      updateMirroredDecl(resultProjection);
 
-    // Update the alternate declaration as well.
-    for (auto alternate : getAlternateDecls(result))
-      updateMirroredDecl(alternate);
+      // Update the alternate declaration as well.
+      for (auto alternate : getAlternateDecls(resultProjection))
+        updateMirroredDecl(alternate);
+
+      // Map the Clang attributes onto Swift attributes.
+      finalizeImportedDecl(*this, decl, resultProjection);
+    }
   }
   if (result || !hadForwardDeclaration)
     ImportedProtocolDecls[std::make_tuple(canon, dc, version)] = result;
@@ -12209,8 +12213,7 @@ static size_t getImportedBaseMemberDeclArity(const ValueDecl *valueDecl) {
 static bool isCloneOfCArrayCounterpart(ClangImporter::Implementation &impl,
                                       const ValueDecl *baseMember,
                                       const ValueDecl *existingMember) {
-  auto *counterpart =
-      importer::getDeclForCounterpartCArrayProjection(baseMember);
+  auto *counterpart = getDeclForCounterpartCArrayProjection(baseMember);
   return counterpart &&
          impl.getOriginalForClonedMember(existingMember) == counterpart;
 }
@@ -12431,7 +12434,7 @@ void ClangRecordMemberLoader::load(const clang::RecordDecl *clangRecord,
     (void)Impl.lookupAndImportSubscripts(swiftDecl);
     (void)Impl.lookupAndImportAsReference(swiftDecl);
     if (auto *classDecl = dyn_cast<ClassDecl>(swiftDecl))
-      (void)Impl.lookupAndImportSynthesizedFactories(classDecl);
+      (void)Impl.lookupAndImportFRTFactories(classDecl);
   }
 }
 } // namespace
@@ -12562,20 +12565,22 @@ bool ClangImporter::Implementation::addMemberAndAlternatesToExtension(
   member = findMemberThatWillLandInAnExtensionContext(member);
   if (!member || member->getDeclContext() != ext)
     return true;
-  if (!isa<AccessorDecl>(member))
-    ext->addMember(member);
+  for (auto *memberProjection : getDeclsForAllCArrayProjections(member)) {
+    if (!isa<AccessorDecl>(memberProjection))
+      ext->addMember(memberProjection);
 
-  for (auto alternate : getAlternateDecls(member)) {
-    if (alternate->getDeclContext() == ext)
-      if (!isa<AccessorDecl>(alternate))
-        ext->addMember(alternate);
-  }
-
-  member->visitAuxiliaryDecls([&](Decl *aux) {
-    if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
-      ext->addMember(auxValue);
+    for (auto alternate : getAlternateDecls(memberProjection)) {
+      if (alternate->getDeclContext() == ext)
+        if (!isa<AccessorDecl>(alternate))
+          ext->addMember(alternate);
     }
-  });
+
+    memberProjection->visitAuxiliaryDecls([&](Decl *aux) {
+      if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
+        ext->addMember(auxValue);
+      }
+    });
+  }
 
   return true;
 }
@@ -12591,7 +12596,8 @@ static void loadMembersOfBaseImportedFromClang(ExtensionDecl *ext) {
   // loading the original class's members. Right now we only check if this
   // happens on the first member.
   if (auto *clangContainer = dyn_cast<clang::ObjCContainerDecl>(clangBase))
-    assert((clangContainer->decls_empty() || !base->getMembers().empty()) &&
+    assert((llvm::all_of(clangContainer->decls(), shouldSuppressDeclImport) ||
+              !base->getMembers().empty()) &&
            "can't load extension members before base has finished");
 }
 
@@ -12641,16 +12647,12 @@ void ClangImporter::Implementation::insertMembersAndAlternates(
     if (!expectedDC)
       expectedDC = member->getDeclContext();
 
-    // If there are alternate declarations for this member, add them.
-    for (auto alternate : getAlternateDecls(member)) {
-      if (alternate->getDeclContext() == expectedDC &&
-          knownAlternateMembers.insert(alternate).second) {
-        members.push_back(alternate);
-      }
-    }
+    // If this declaration shouldn't be visible, we won't add it to the list,
+    // but we still add its alternates and auxiliary decls: for example, a
+    // property accessor is suppressed in favor of its property, but its
+    // class-method alternate is not.
+    bool suppressed = shouldSuppressDeclImport(nd);
 
-    // If there are auxiliary declarations (e.g., produced by macros), load
-    // those.
     auto addAuxiliaryDecls = [&](Decl *forDecl) {
       forDecl->visitAuxiliaryDecls([&](Decl *aux) {
         if (auto auxValue = dyn_cast<ValueDecl>(aux)) {
@@ -12660,17 +12662,30 @@ void ClangImporter::Implementation::insertMembersAndAlternates(
         }
       });
     };
-    addAuxiliaryDecls(member);
-    for (auto alternate : getAlternateDecls(member))
-      addAuxiliaryDecls(alternate);
 
-    // If this declaration shouldn't be visible, don't add it to
-    // the list.
-    if (shouldSuppressDeclImport(nd))
+    for (auto *projection : getDeclsForAllCArrayProjections(member)) {
+      // If there are alternate declarations for this member, add them.
+      for (auto alternate : getAlternateDecls(projection)) {
+        if (alternate->getDeclContext() == expectedDC &&
+            knownAlternateMembers.insert(alternate).second) {
+          members.push_back(alternate);
+        }
+      }
+
+      // If there are auxiliary declarations (e.g., produced by macros), load
+      // those.
+      addAuxiliaryDecls(projection);
+      for (auto alternate : getAlternateDecls(projection))
+        addAuxiliaryDecls(alternate);
+
+      // Add the member (last, for historical reasons).
+      if (!suppressed && projection->getDeclContext() == expectedDC)
+        members.push_back(projection);
+    }
+
+    if (suppressed)
       return true;
 
-    if (member->getDeclContext() == expectedDC)
-      members.push_back(member);
     if (nameVersion.supportsConcurrency()) {
       assert(!asyncImport &&
              "Should only have a single version with concurrency enabled");

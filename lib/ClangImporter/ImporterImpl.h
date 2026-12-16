@@ -24,6 +24,7 @@
 #include "ImportName.h"
 #include "SwiftLookupTable.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/Identifier.h"
@@ -31,6 +32,7 @@
 #include "swift/AST/Module.h"
 #include "swift/AST/RequirementSignature.h"
 #include "swift/AST/Type.h"
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/FileTypes.h"
 #include "swift/Basic/SourceLoc.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -958,8 +960,7 @@ public:
   ///
   /// This function is idempotent, and if successful, ensures the synthesized
   /// factories that it returns are members of \a Record.
-  llvm::ArrayRef<ValueDecl *>
-  lookupAndImportSynthesizedFactories(ClassDecl *Record);
+  llvm::ArrayRef<ValueDecl *> lookupAndImportFRTFactories(ClassDecl *Record);
 
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
@@ -986,6 +987,8 @@ public:
       LookupAmbiguity,
       NotAFunction,
       WrongSignature,
+      /// The annotation has not been validated yet.
+      NotYetValidated,
     };
 
   private:
@@ -994,6 +997,11 @@ public:
     llvm::PointerIntPair<ConstructorDecl *, 3, Error> toSmartPtrAndError;
 
   public:
+    /// An annotation that has not been validated yet.
+    RefCountedPtrInfo()
+        : toRawPtrAndError(nullptr, Error::NotYetValidated),
+          toSmartPtrAndError(nullptr, Error::NotYetValidated) {}
+
     /// A record that is not annotated with SWIFT_REFCOUNTED_PTR
     static RefCountedPtrInfo notAnnotated() {
       return {"", nullptr, Error::NoError, nullptr, Error::Missing};
@@ -1018,6 +1026,10 @@ public:
 
     bool isAnnotated() const {
       return toSmartPtrAndError.getInt() != Error::Missing;
+    }
+
+    bool isValidated() const {
+      return toRawPtrAndError.getInt() != Error::NotYetValidated;
     }
 
     /// Whether the record is not a valid SWIFT_REFCOUNTED_PTR, including when
@@ -1054,18 +1066,106 @@ public:
   /// publicly inherits from one without being annotated itself.
   VarDecl *lookupAndImportAsReference(NominalTypeDecl *Record);
 
+  /// The importer's state for one Clang record: the Swift type imported from
+  /// it, and the members synthesized for that type lazily.
+  ///
+  /// Allocated in the ASTContext and never moved, so references to it remain
+  /// valid across imports, which may create more records' infos.
+  struct ClangRecordInfo {
+    /// A lazily computed declaration, or null if there is none. Once set to
+    /// a declaration, this cannot be set again.
+    template <typename T>
+    class LazyMember {
+      /// The decl pointer and a spare bit that records whether it has been set.
+      llvm::PointerIntPair<T *, 1, bool> value;
+
+    public:
+      bool isLoaded() const { return value.getInt(); }
+      T *get() const {
+        ASSERT(isLoaded());
+        return value.getPointer();
+      }
+      void set(T *decl) {
+        ASSERT((!isLoaded() || !value.getPointer()) && "decl already set");
+        value.setPointerAndInt(decl, true);
+      }
+    };
+
+    /// A lazily computed, fixed size array of declarations, allocated in the
+    /// Swift ASTContext. Once set to non-empty, this cannot be set again.
+    template <typename T>
+    class LazyFixedArray {
+      /// The elements and a spare bit that records whether they have been set.
+      llvm::PointerIntPair<T *const *, 1, bool> data;
+      uint32_t size = 0;
+
+    public:
+      bool isLoaded() const { return data.getInt(); }
+
+      ArrayRef<T *> getElements() const {
+        ASSERT(isLoaded());
+        return {data.getPointer(), size};
+      }
+
+      void setEmpty() {
+        ASSERT((!isLoaded() || size == 0) && "decls already non-empty");
+        data.setPointerAndInt(nullptr, true);
+        size = 0;
+      }
+
+      /// Copies \p decls into the ASTContext, and returns the copy.
+      ArrayRef<T *> setElements(const ASTContext &ctx, ArrayRef<T *> decls) {
+        if (decls.empty()) {
+          setEmpty();
+          return {};
+        }
+        ASSERT((!isLoaded() || size == 0) && "overwriting non-empty decls");
+        auto copy = ctx.AllocateCopy(decls);
+        data.setPointerAndInt(copy.data(), true);
+        size = copy.size();
+        return copy;
+      }
+    };
+
+    /// The Swift type imported from the record. Set by VisitRecordDecl.
+    NominalTypeDecl *nominal = nullptr;
+
+    /// .pointee, and the __operatorStar() and mutating __operatorStar() it is
+    /// built on, which are only valid once pointee is loaded.
+    LazyMember<VarDecl> pointee;
+    FuncDecl *operatorStar = nullptr;
+    FuncDecl *mutatingOperatorStar = nullptr;
+
+    LazyMember<FuncDecl> successor;
+    LazyMember<FuncDecl> operatorBool;
+    LazyMember<VarDecl> asReference;
+    LazyFixedArray<SubscriptDecl> subscripts;
+
+    /// The initializers synthesized for the record that are not imported from
+    /// a C++ constructor.
+    LazyFixedArray<ValueDecl> synthesizedInits;
+
+    RefCountedPtrInfo refCountedPtr;
+  };
+  static_assert(std::is_trivially_destructible_v<ClangRecordInfo>,
+                "ClangRecordInfo is allocated in the ASTContext");
+
+  /// Returns the info for \a record, creating it if needed.
+  ClangRecordInfo &getRecordInfo(const clang::RecordDecl *record);
+
+  /// Returns the info for the record that \a nominal is imported from,
+  /// creating it if needed.
+  ClangRecordInfo &getRecordInfo(const NominalTypeDecl *nominal) {
+    return getRecordInfo(cast<clang::RecordDecl>(nominal->getClangDecl()));
+  }
+
+  /// Resets the info for \a record, if any, e.g., when its import fails.
+  void resetRecordInfo(const clang::RecordDecl *record);
+
 private:
-  /// Stores <.pointee, func __operatorStar(), mutating func __operatorStar()>
-  llvm::DenseMap<NominalTypeDecl *,
-                 std::tuple<VarDecl *, FuncDecl *, FuncDecl *>>
-      importedPointeeCache;
-  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedSuccessorCache;
-  llvm::DenseMap<NominalTypeDecl *, llvm::SmallVector<SubscriptDecl *, 1>>
-      importedSubscriptsCache;
-  llvm::DenseMap<NominalTypeDecl *, FuncDecl *> importedOperatorBoolCache;
-  llvm::DenseMap<ClassDecl *, TinyPtrVector<ValueDecl *>> frtFactoryCache;
-  llvm::DenseMap<NominalTypeDecl *, RefCountedPtrInfo> refCountedPtrInfoCache;
-  llvm::DenseMap<NominalTypeDecl *, VarDecl *> importedAsReferenceCache;
+  /// The info for each Clang record that the importer has visited, keyed by
+  /// the record's canonical declaration.
+  llvm::DenseMap<const clang::RecordDecl *, ClangRecordInfo *> ImportedRecords;
 
 public:
   /// Cache of synthesized derived-to-base pointer upcast functions,
@@ -1618,19 +1718,14 @@ public:
   ///        projection was requested for a declaration that doesn't have
   ///        storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \p version, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(const clang::NamedDecl *decl, Version version,
-                               BodyFn &&importVersion,
-                               bool addAlternate = true) {
+                               BodyFn &&importVersion) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, Version>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
-        decl, version, [&](Version v) -> Decl * { return importVersion(v); },
-        addAlternate));
+        decl, version, [&](Version v) -> Decl * { return importVersion(v); }));
   }
 
   /// If \p needsBoth is true, imports a declaration for both the modern and
@@ -1644,16 +1739,12 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the legacy projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
-  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection,
-                               bool addAlternate = true) {
+  auto forEachCArrayProjection(bool needsBoth, BodyFn &&importProjection) {
     return forEachCArrayProjection(
         needsBoth ? CArrayProjection::Legacy : CArrayProjection::Modern,
-        std::move(importProjection), addAlternate);
+        std::move(importProjection));
   }
 
   /// Imports a declaration for both the modern C array projection and
@@ -1667,31 +1758,25 @@ public:
   ///        unimportable, or if a \c HiddenStorage projection was requested for
   ///        a declaration that doesn't have storage.
   ///
-  /// \param addAlternate Whether to record the counterpart projection as an
-  ///        alternate of the modern one.
-  ///
   /// \returns The result of importing \c Modern, or null if that failed.
   template <typename BodyFn>
   auto forEachCArrayProjection(CArrayProjection neededCounterpartProjection,
-                               BodyFn &&importProjection,
-                               bool addAlternate = true) {
+                               BodyFn &&importProjection) {
     using DeclTy =
         std::remove_pointer_t<std::invoke_result_t<BodyFn &, CArrayProjection>>;
     return cast_or_null<DeclTy>(forEachCArrayProjectionImpl(
         neededCounterpartProjection,
-        [&](CArrayProjection p) -> Decl * { return importProjection(p); },
-        addAlternate));
+        [&](CArrayProjection p) -> Decl * { return importProjection(p); }));
   }
 
 private:
   Decl *forEachCArrayProjectionImpl(
     const clang::NamedDecl *decl, Version version,
-    llvm::function_ref<Decl *(Version)> importVersion, bool addAlternate);
+    llvm::function_ref<Decl *(Version)> importVersion);
 
   Decl *forEachCArrayProjectionImpl(
       CArrayProjection neededProjection,
-      llvm::function_ref<Decl *(CArrayProjection)> importProjection,
-      bool addAlternate);
+      llvm::function_ref<Decl *(CArrayProjection)> importProjection);
 
 public:
   Decl *importDeclImpl(const clang::NamedDecl *ClangDecl, Version version,
@@ -2633,57 +2718,6 @@ computeLegacyCArrayType(ImportedType modernType,
 /// Determines which C array projection, besides the modern one, \p decl needs.
 /// \c Modern indicates that no C array projections are involved.
 CArrayProjection getNeededCArrayCounterpart(const clang::NamedDecl *decl);
-
-/// The other C array projection of \p decl, or null if \p decl has none (or
-/// has no projections at all). To tell a declaration with no projections apart
-/// from one with a modern projection only, check for a
-/// \c CArrayProjectionAttr ; to get only a legacy or only a hidden storage
-/// projection, use \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-/// Switch to the C array projection of \p decl that is \p projection.
-///
-/// \returns \p decl if it has no C array projections or is already the
-///          requested one; otherwise its counterpart if that is the requested
-///          projection, or null if the requested projection doesn't exist.
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjection(DeclTy *decl, CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-/// Switch to the C array projection of \p decl that is the same as the
-/// projection of \p reference.
-///
-/// \returns \p decl if \p reference has no C array projections; otherwise the
-///          same thing as \c getDeclForCArrayProjection() .
-template <typename DeclTy>
-DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                           const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
 
 /// Whether we should suppress the import of the given Clang declaration.
 bool shouldSuppressDeclImport(const clang::Decl *decl);

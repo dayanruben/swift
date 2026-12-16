@@ -28,6 +28,7 @@
 #include "swift/AST/PlatformKindUtils.h"
 #include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/CaptureInfo.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -1958,6 +1959,21 @@ bool Decl::isAlwaysWeakImported() const {
     return true;
 
   if (isUnavailable())
+    return true;
+
+  // A declaration that is introduced in a dynamic custom availability domain
+  // may be missing at runtime, regardless of how the client is deployed, since
+  // custom domains don't have deployment targets. This matches how Clang weak
+  // imports declarations in dynamic domains.
+  // FIXME: [availability] Compare with a deployment target for the domain.
+  auto &ctx = getASTContext();
+  if (hasAnyMatchingActiveAvailableAttr([&](SemanticAvailableAttr attr) {
+        auto *customDomain = attr.getDomain().getCustomDomain();
+        return customDomain &&
+               customDomain->getKind() ==
+                   CustomAvailabilityDomain::Kind::Dynamic &&
+               attr.getIntroducedDomainAndRange(ctx);
+      }))
     return true;
 
   if (auto *accessor = dyn_cast<AccessorDecl>(this))
@@ -11310,45 +11326,6 @@ Type AbstractFunctionDecl::getMethodInterfaceType() const {
   return Ty->castTo<AnyFunctionType>()->getResult();
 }
 
-// These helpers are copied from ImporterImpl.h.
-// FIXME: Refactor C array helpers (these might become Decl methods)
-template <typename DeclTy>
-static DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjection(DeclTy *decl,
-                                          CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                                  const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
-
 AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
   // Async functions can't have async alternatives
   if (hasAsync())
@@ -12175,8 +12152,11 @@ ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
 }
 
 bool AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices() const {
+  // A constructor template's Clang node is its FunctionTemplateDecl.
+  auto *clangDecl = getClangDecl();
   return isInstanceMethod() &&
-         !isa_and_nonnull<clang::CXXConstructorDecl>(getClangDecl());
+         !isa_and_nonnull<clang::CXXConstructorDecl>(
+             clangDecl ? clangDecl->getAsFunction() : nullptr);
 }
 
 unsigned AbstractFunctionDecl::getLifetimeDependenceResultIndex() const {
