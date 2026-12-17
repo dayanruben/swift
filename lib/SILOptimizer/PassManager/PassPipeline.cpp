@@ -929,8 +929,6 @@ static void addLateLoopOptPassPipeline(SILPassPipelinePlan &P) {
   // anymore after the last devirtualizer run.
   P.addLateDeadFunctionAndGlobalElimination();
 
-  // Perform the final lowering transformations.
-  P.addCodeSinking();
   // Optimize access markers for better LICM: might merge accesses
   // It will also set the no_nested_conflict for dynamic accesses
   P.addAccessEnforcementReleaseSinking();
@@ -996,6 +994,9 @@ static void addLastChanceOptPassPipeline(SILPassPipelinePlan &P) {
 
   // In optimized builds, do the inter-procedural analysis in a module pass.
   P.addStackProtection();
+
+  // Sink instructions after all other optimizations, e.g. after LICM.
+  P.addCodeSinking();
 }
 
 static void addSILDebugInfoGeneratorPipeline(SILPassPipelinePlan &P) {
@@ -1126,8 +1127,13 @@ SILPassPipelinePlan::getPerformancePassPipeline(const SILOptions &Options) {
 
   P.addKillInvalidDebugValues();
 
-  // Must run right before the OwnershipModelEliminator because it inserts unsafe ownership conversions.
+  // Must run after all other OSSA optimizations - right before the OwnershipModelEliminator (only
+  // followed by UnownedCopyElimination) - because it inserts unsafe ownership conversions.
   P.addLateCopyToBorrowOptimization();
+
+  // Must run immediately before ownership is lowered: it decides which of the copies which OSSA
+  // requires for unowned values actually need to become a retain/release pair.
+  P.addUnownedCopyElimination();
 
   P.addOwnershipModelEliminator();
 

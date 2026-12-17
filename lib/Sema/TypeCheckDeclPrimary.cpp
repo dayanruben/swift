@@ -2420,7 +2420,7 @@ public:
     DeclVisitor<DeclChecker>::visit(decl);
 
     TypeChecker::checkExistentialTypes(decl);
-    diagnoseUnusableForeignTypesInDecl(decl);
+    recordDeclForUnusableForeignTypeCheck(decl);
 
     if (auto VD = dyn_cast<ValueDecl>(decl)) {
       TypeChecker::checkForForbiddenPrefix(Ctx, VD->getBaseName());
@@ -2954,6 +2954,7 @@ public:
       const auto *Pat = PBD->getPattern(i);
       Pat->forEachVariable([&](VarDecl *var) {
         this->visitBoundVariable(var);
+        TypeChecker::checkDistributedMemberIsolation(var);
 
         auto markVarAndPBDInvalid = [PBD, var] {
           PBD->setInvalid();
@@ -4027,6 +4028,7 @@ public:
 
     TypeChecker::checkDeclAttributes(FD);
     TypeChecker::checkDistributedFunc(FD);
+    TypeChecker::checkDistributedMemberIsolation(FD);
     checkEmbeddedRestrictionsInSignature(FD);
 
     // Untyped throws might need to be diagnosed.
