@@ -600,7 +600,7 @@ EXPERIMENTAL_FEATURE(CoroutineFunctions, false)
 
 /// Single-yield functions, declared with `-> yield T`, `-> yield borrow T`
 /// or `-> yield inout T`.
-EXPERIMENTAL_FEATURE(SingleYieldFunctions, false)
+EXPERIMENTAL_FEATURE(SingleYieldFunctions, true)
 
 EXPERIMENTAL_FEATURE(AddressableParameters, true)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AddressableTypes, true)
@@ -749,12 +749,12 @@ SUPPRESSIBLE_EXPERIMENTAL_FEATURE(BackDeployFrozenValueTypes, true)
 /// Import C arrays using newer types like InlineArray. This flag has no effect
 /// if the minimum deployment target is not high enough to guarantee InlineArray
 /// will be available.
-EXPERIMENTAL_FEATURE(ModernImportedCArrays, true)
+EXPERIMENTAL_FEATURE(ImportInlineArrays, true)
 
 /// Import C arrays using newer types like InlineArray. This flag limits the
 /// availability of affected declarations and is not expected to be incorporated
 /// into a future language version.
-EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
+EXPERIMENTAL_FEATURE(ImportInlineArraysOnly, true)
 
 /// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
 /// passing `-enable-lifetime-resolution`.
@@ -764,6 +764,9 @@ EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
 /// imports as in the legacy projection) in the signatures of `@objc` and `@c`
 /// declarations.
 EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
+
+/// Allow spelling and conforming to `AnyReference`.
+EXPERIMENTAL_FEATURE(AnyReference, false)
 
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE

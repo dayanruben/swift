@@ -4628,10 +4628,13 @@ printParameterFlags(ASTPrinter &printer, const PrintOptions &options,
 void PrintAST::visitVarDecl(VarDecl *decl) {
   printDocumentationComment(decl);
   // Print @_hasStorage when the attribute is not already
-  // on, decl has storage and it is on a class.
+  // on, decl has storage and it is in a struct or class. An ABI-only
+  // counterpart reports the storage of its API counterpart, but `@abi`
+  // forbids the attribute.
   if (Options.PrintForSIL && decl->hasStorage() &&
       isStructOrClassContext(decl->getDeclContext()) &&
-      !decl->getAttrs().hasAttribute<HasStorageAttr>())
+      !decl->getAttrs().hasAttribute<HasStorageAttr>() &&
+      ABIRoleInfo(decl).providesAPI())
     Printer << "@_hasStorage ";
   printAttributes(decl);
   printAccess(decl);
@@ -8342,6 +8345,9 @@ public:
     if (T->hasExplicitAnyObject())
       printSpecial("AnyObject");
 
+    if (T->hasExplicitAnyReference())
+      printSpecial("_AnyReference");
+
     for (auto ip : T->getInverses())
       printSpecial(getProtocolName(getKnownProtocolKind(ip)), true);
 
@@ -8833,6 +8839,7 @@ void LayoutConstraintInfo::print(ASTPrinter &Printer,
   case LayoutConstraintKind::UnknownLayout:
   case LayoutConstraintKind::RefCountedObject:
   case LayoutConstraintKind::NativeRefCountedObject:
+  case LayoutConstraintKind::ObjectReference:
   case LayoutConstraintKind::Class:
   case LayoutConstraintKind::NativeClass:
   case LayoutConstraintKind::Trivial:
@@ -9291,7 +9298,8 @@ static Type stripParameterizedProtocolArgs(Type type) {
       return ProtocolCompositionType::get(
           type->getASTContext(), processedMembers,
           compositionType->getInverses(),
-          compositionType->hasExplicitAnyObject());
+          compositionType->hasExplicitAnyObject(),
+          compositionType->hasExplicitAnyReference());
     }
     return type;
   }

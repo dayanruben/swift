@@ -281,6 +281,15 @@ struct ASTContext::Implementation {
   /// The name can be either the module's real name of the module's ABI name.
   llvm::DenseMap<Identifier, llvm::SmallVector<ModuleDecl *, 1>> NameToModules;
 
+  /// The map from the name of a module that decls were originally defined in,
+  /// according to their `@_originallyDefinedIn` attributes, to the loaded
+  /// modules that define those decls now.
+  llvm::DenseMap<Identifier, llvm::SmallVector<ModuleDecl *, 1>>
+      OriginalNameToModules;
+
+  /// Loaded modules that have not been added to \c OriginalNameToModules yet.
+  std::vector<ModuleDecl *> ModulesPendingOriginalNameIndexing;
+
   // FIXME: This is a StringMap rather than a StringSet because StringSet
   // doesn't allow passing in a pre-existing allocator.
   llvm::StringMap<Identifier::Aligner, llvm::BumpPtrAllocator&>
@@ -303,6 +312,9 @@ struct ASTContext::Implementation {
 
   /// The AnyObject type.
   CanType AnyObjectType;
+
+  /// The AnyReference type.
+  CanType AnyReferenceType;
 
 #define KNOWN_STDLIB_TYPE_DECL(NAME, DECL_CLASS, NUM_GENERIC_PARAMS) \
   /** The declaration of Swift.NAME. */ \
@@ -927,6 +939,8 @@ void ASTContext::Implementation::dump(llvm::raw_ostream &os) const {
   SIZE(LoadedModules);
   SIZE(RecoveredHiddenTypes);
   SIZE(NameToModules);
+  SIZE(OriginalNameToModules);
+  SIZE(ModulesPendingOriginalNameIndexing);
   SIZE(IdentifierTable);
   SIZE(Cleanups);
   SIZE_AND_BYTES(ModuleLoaders);
@@ -1425,6 +1439,22 @@ CanType ASTContext::getAnyObjectConstraint() const {
 
 CanType ASTContext::getAnyObjectType() const {
   return ExistentialType::get(getAnyObjectConstraint())
+      ->getCanonicalType();
+}
+
+CanType ASTContext::getAnyReferenceConstraint() const {
+  if (getImpl().AnyReferenceType) {
+    return getImpl().AnyReferenceType;
+  }
+
+  getImpl().AnyReferenceType =
+      CanType(ProtocolCompositionType::theAnyReferenceType(*this));
+  return getImpl().AnyReferenceType;
+}
+
+CanType ASTContext::getAnyReferenceType() const {
+  return ExistentialType::get(
+             ProtocolCompositionType::theAnyReferenceType(*this))
       ->getCanonicalType();
 }
 
@@ -2768,6 +2798,15 @@ ModuleDecl *ASTContext::getLoadedModule(Identifier ModuleName) const {
   return getImpl().LoadedModules.lookup(realName);
 }
 
+/// Remove \p M from the index of modules by original module name.
+static void forgetOriginalModuleNames(ASTContext::Implementation &impl,
+                                      ModuleDecl *M) {
+  auto isModule = [&](ModuleDecl *module) { return module == M; };
+  llvm::erase_if(impl.ModulesPendingOriginalNameIndexing, isModule);
+  for (auto &entry : impl.OriginalNameToModules)
+    llvm::erase_if(entry.second, isModule);
+}
+
 void ASTContext::addLoadedModule(ModuleDecl *M) {
   assert(M);
   // Add a loaded module using an actual module name (physical name
@@ -2793,9 +2832,15 @@ void ASTContext::addLoadedModule(ModuleDecl *M) {
 
     if (RealName != ABIName)
       llvm::erase_if(NameToModules[ABIName], isCurrentModule);
+
+    forgetOriginalModuleNames(getImpl(), current);
   }
 
   LoadedModules[RealName] = M;
+
+  // The module's files might not be populated yet, so defer indexing the
+  // names of the modules that its decls were originally defined in.
+  getImpl().ModulesPendingOriginalNameIndexing.push_back(M);
 
   // Add the module to the mapping from module name to list of modules that
   // share that name.
@@ -2819,6 +2864,8 @@ void ASTContext::removeLoadedModule(Identifier RealName) {
       auto &vector = getImpl().NameToModules[M->getABIName()];
       llvm::erase_if(vector, eraseModule);
     }
+
+    forgetOriginalModuleNames(getImpl(), M);
   }
 
   getImpl().LoadedModules.erase(RealName);
@@ -3328,6 +3375,27 @@ ASTContext::getModulesByRealOrABIName(StringRef ModuleName) {
     return it->second;
 
   return {};
+}
+
+llvm::ArrayRef<ModuleDecl *>
+ASTContext::getModulesByOriginalModuleName(Identifier ModuleName) {
+  auto &impl = getImpl();
+
+  // Index the modules that were loaded since the last query. Each module is
+  // indexed once, so decls that are added to a module afterward (for example,
+  // by LLDB) can't be found by the name of their original module. Adding a
+  // decl with an @_originallyDefinedIn attribute that way isn't supported.
+  for (auto *M : std::exchange(impl.ModulesPendingOriginalNameIndexing, {})) {
+    llvm::SetVector<Identifier> names;
+    M->collectOriginallyDefinedInModuleNames(names);
+    for (auto name : names)
+      impl.OriginalNameToModules[name].push_back(M);
+  }
+
+  auto it = impl.OriginalNameToModules.find(ModuleName);
+  if (it == impl.OriginalNameToModules.end())
+    return {};
+  return it->second;
 }
 
 ModuleDecl *ASTContext::getStdlibModule(bool loadIfAbsent) {
@@ -4986,16 +5054,19 @@ ClassType::ClassType(ClassDecl *D, Type parent, ArrayRef<Type> args,
                      RecursiveTypeProperties properties)
   : NominalType(TypeKind::Class, D, parent, args, ctx, properties) {}
 
-ProtocolCompositionType *
-ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
-                               InvertibleProtocolSet Inverses,
-                               bool HasExplicitAnyObject) {
-  assert(Members.size() != 1 || HasExplicitAnyObject || !Inverses.empty());
+ProtocolCompositionType *ProtocolCompositionType::build(
+    const ASTContext &C, ArrayRef<Type> Members, InvertibleProtocolSet Inverses,
+    bool HasExplicitAnyObject, bool HasExplicitAnyReference) {
+  ASSERT(Members.size() != 1 || HasExplicitAnyObject ||
+         HasExplicitAnyReference || !Inverses.empty());
+  ASSERT(!(HasExplicitAnyObject && HasExplicitAnyReference) &&
+         "AnyObject implies AnyReference");
 
   // Check to see if we've already seen this protocol composition before.
   llvm::FoldingSetInsertToken InsertToken;
   llvm::FoldingSetNodeID ID;
-  ProtocolCompositionType::Profile(ID, Members, Inverses, HasExplicitAnyObject);
+  ProtocolCompositionType::Profile(ID, Members, Inverses, HasExplicitAnyObject,
+                                   HasExplicitAnyReference);
 
   bool isCanonical = true;
   RecursiveTypeProperties properties;
@@ -5015,11 +5086,9 @@ ProtocolCompositionType::build(const ASTContext &C, ArrayRef<Type> Members,
   // Use trailing objects for member type storage
   auto size = totalSizeToAlloc<Type>(Members.size());
   auto mem = C.Allocate(size, alignof(ProtocolCompositionType), arena);
-  auto compTy = new (mem) ProtocolCompositionType(isCanonical ? &C : nullptr,
-                                                  Members,
-                                                  Inverses,
-                                                  HasExplicitAnyObject,
-                                                  properties);
+  auto compTy = new (mem) ProtocolCompositionType(
+      isCanonical ? &C : nullptr, Members, Inverses, HasExplicitAnyObject,
+      HasExplicitAnyReference, properties);
   C.getImpl().getArena(arena).ProtocolCompositionTypes.insert(compTy,
                                                               InsertToken);
   return compTy;

@@ -258,7 +258,7 @@ namespace {
         Impl.getClangInstance()->getPreprocessorOpts().ImplicitPCHInclude =
             PCH.value();
         Impl.IsReadingBridgingPCH = true;
-        Impl.setSinglePCHImport(PCH.value());
+        Impl.setSinglePCHImport(PCH);
       }
 
       return true;
@@ -1356,7 +1356,7 @@ ClangImporter::getOrCreatePCH(const ClangImporterOptions &ImporterOptions,
     }
   }
 
-  return PCHFilename.value();
+  return PCHFilename;
 }
 
 std::string
@@ -3167,11 +3167,11 @@ bool PlatformAvailability::treatDeprecatedAsUnavailable(
 
 static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
   // Unconditionally enable modern types.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArraysOnly))
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArraysOnly))
     return CArrayProjection::Modern;
 
   // Enable only if target is high enough to guarantee support.
-  if (ctx.LangOpts.hasFeature(Feature::ModernImportedCArrays)) {
+  if (ctx.LangOpts.hasFeature(Feature::ImportInlineArrays)) {
     auto targetAvailability = AvailabilityRange::forInliningTarget(ctx);
     auto typeAvailability = ctx.getInlineArrayAvailability();
 
@@ -3180,11 +3180,10 @@ static CArrayProjection selectCArrayProjection(ASTContext &ctx) {
     } else {
       // Did the user explicitly enable this? If so, we should warn them they're
       // not getting it.
-      auto langMode = Feature::ModernImportedCArrays.getLanguageMode()
+      auto langMode = Feature::ImportInlineArrays.getLanguageMode()
                           .value_or(LanguageMode::future);
       if (!ctx.LangOpts.isLanguageModeAtLeast(langMode)) {
-        ctx.Diags.diagnose(SourceLoc(),
-                           diag::cannot_enable_modern_imported_c_arrays,
+        ctx.Diags.diagnose(SourceLoc(), diag::cannot_enable_inline_arrays,
                            ctx.getTargetAvailabilityDomain(),
                            targetAvailability, typeAvailability);
       }
@@ -6416,12 +6415,9 @@ static bool checkConditionalParams(
     const auto &argList = specDecl->getTemplateArgs();
     for (auto argToCheck : argumentsToCheck) {
       auto arg = argList[argToCheck.first];
-      llvm::SmallVector<clang::TemplateArgument, 1> nonPackArgs;
-      if (arg.getKind() == clang::TemplateArgument::Pack) {
-        auto pack = arg.getPackAsArray();
-        nonPackArgs.assign(pack.begin(), pack.end());
-      } else
-        nonPackArgs.push_back(arg);
+      auto nonPackArgs = arg.getKind() == clang::TemplateArgument::Pack
+                             ? arg.getPackAsArray()
+                             : ArrayRef<clang::TemplateArgument>(arg);
       for (auto nonPackArg : nonPackArgs) {
         if (nonPackArg.getKind() != clang::TemplateArgument::Type) {
           if (impl && impl->DiagnosedConditionalAttrParams
@@ -7995,11 +7991,22 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   auto paramsA = paramsOf(a), paramsB = paramsOf(b);
   if (paramsA.size() != paramsB.size())
     return false;
+  const auto *clangA = dyn_cast_or_null<clang::FunctionDecl>(a->getClangDecl());
+  const auto *clangB = dyn_cast_or_null<clang::FunctionDecl>(b->getClangDecl());
+  // Compare a cell as the parameter it spells.
+  auto typeOf = [](Type type, const clang::FunctionDecl *other,
+                   unsigned index) {
+    if (other && index < other->getNumParams())
+      if (Type projected = importer::getCellParameterProjection(
+              type, other->getParamDecl(index)->getType()))
+        return projected;
+    return type;
+  };
   for (auto i : indices(paramsA)) {
     // Compare canonical types, on the same `getOldType()`s, exactly what
     // `ObjCImplementationChecker` does.
-    if (paramsA[i].getOldType()->getCanonicalType() !=
-        paramsB[i].getOldType()->getCanonicalType())
+    if (typeOf(paramsA[i].getOldType(), clangB, i)->getCanonicalType() !=
+        typeOf(paramsB[i].getOldType(), clangA, i)->getCanonicalType())
       return false;
   }
   return true;
@@ -10977,6 +10984,64 @@ importer::getCxxOperatorKind(StringRef name) {
       return op;
   }
   return std::nullopt;
+}
+
+Type importer::getCellReferent(Type type, bool &isConst) {
+  if (Type object = type->getOptionalObjectType())
+    type = object;
+  auto *ref = type->getAs<StructType>();
+  if (!ref || !ref->hasGenericArgs() ||
+      ref->getDecl() != ref->getASTContext().getRefDecl())
+    return Type();
+  auto *cell = ref->getGenericArgs()[0]->getAs<StructType>();
+  if (!cell || !cell->hasGenericArgs())
+    return Type();
+  ASTContext &ctx = cell->getASTContext();
+  if (cell->getDecl() == ctx.getCellDecl())
+    isConst = true;
+  else if (cell->getDecl() == ctx.getMutableCellDecl())
+    isConst = false;
+  else
+    return Type();
+  return cell->getGenericArgs()[0];
+}
+
+/// Whether \p type is a `__single` pointer.
+static bool isSinglePointer(clang::QualType type) {
+  if (!type->isPointerType())
+    return false;
+  while (const auto *attributed = type->getAs<clang::AttributedType>()) {
+    if (attributed->getAttrKind() == clang::attr::PtrSingle)
+      return true;
+    type = attributed->getModifiedType();
+  }
+  return false;
+}
+
+Type importer::getCellParameterProjection(Type type,
+                                          clang::QualType clangType) {
+  bool isConst;
+  Type referent = getCellReferent(type, isConst);
+  bool isReference = clangType->isLValueReferenceType();
+  if (!referent || !(isReference || isSinglePointer(clangType)) ||
+      clangType->getPointeeType().isConstQualified() != isConst)
+    return Type();
+  // A reference or a pointer to a foreign reference type imports as the
+  // object itself.
+  if (clangType->getPointeeType()->isRecordType() &&
+      referent->isForeignReferenceType())
+    return Type();
+  bool isOptional = bool(type->getOptionalObjectType());
+  if (isReference) {
+    // A reference cannot be null.
+    if (isOptional)
+      return Type();
+    return isConst ? referent : InOutType::get(referent);
+  }
+  // A pointer that may be null imports as an optional.
+  Type pointer = referent->wrapInPointer(isConst ? PTK_UnsafePointer
+                                                 : PTK_UnsafeMutablePointer);
+  return isOptional ? Type(OptionalType::get(pointer)) : pointer;
 }
 
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,

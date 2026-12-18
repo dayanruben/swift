@@ -889,6 +889,7 @@ void Serializer::writeBlockInfoBlock() {
   BLOCK_RECORD(options_block, PUBLIC_MODULE_NAME);
   BLOCK_RECORD(options_block, SWIFT_INTERFACE_COMPILER_VERSION);
   BLOCK_RECORD(options_block, LIBRARY_LEVEL);
+  BLOCK_RECORD(options_block, ORIGINALLY_DEFINED_IN_MODULE_NAME);
 
   BLOCK(INPUT_BLOCK);
   BLOCK_RECORD(input_block, IMPORTED_MODULE);
@@ -1254,6 +1255,20 @@ void Serializer::writeHeader() {
       options_block::LibraryLevelLayout LibLevel(Out);
       LibLevel.emit(ScratchRecord,
                     unsigned(M->getASTContext().LangOpts.LibraryLevel));
+
+      // Record the modules that decls were originally defined in, so that
+      // clients can find decls by mangled names that use those module names.
+      llvm::SetVector<Identifier> originalModuleNames;
+      if (SF)
+        SF->collectOriginallyDefinedInModuleNames(originalModuleNames);
+      else
+        M->collectOriginallyDefinedInModuleNames(originalModuleNames);
+      if (!originalModuleNames.empty()) {
+        options_block::OriginallyDefinedInModuleNameLayout OriginalModuleName(
+            Out);
+        for (auto name : originalModuleNames)
+          OriginalModuleName.emit(ScratchRecord, name.str());
+      }
 
       if (M->isAggressiveCMOEnabled()) {
         options_block::AggressiveCMOEnabledLayout AggressiveCMOEnabled(Out);
@@ -1803,6 +1818,9 @@ void Serializer::serializeGenericRequirements(
         break;
       case LayoutConstraintKind::TrivialOfAtMostSize:
         rawKind = LayoutRequirementKind::TrivialOfAtMostSize;
+        break;
+      case LayoutConstraintKind::ObjectReference:
+        rawKind = LayoutRequirementKind::ObjectReference;
         break;
       case LayoutConstraintKind::Class:
         rawKind = LayoutRequirementKind::Class;
@@ -6561,7 +6579,8 @@ public:
         S.DeclTypeAbbrCodes[ProtocolCompositionTypeLayout::Code];
     ProtocolCompositionTypeLayout::emitRecord(
         S.Out, S.ScratchRecord, abbrCode, composition->hasExplicitAnyObject(),
-        inverseCopyable, inverseEscapable, inverseDeinitable, protocols);
+        composition->hasExplicitAnyReference(), inverseCopyable,
+        inverseEscapable, inverseDeinitable, protocols);
   }
 
   void

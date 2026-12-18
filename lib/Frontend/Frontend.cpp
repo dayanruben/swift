@@ -85,34 +85,6 @@ std::string CompilerInvocation::getPCHHash() const {
   return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
 }
 
-std::string CompilerInvocation::getModuleScanningHash() const {
-  using llvm::hash_combine;
-
-  // The compiler version is folded into the hash so that swapping the
-  // swift-frontend binary forces the serialized scanner cache to be
-  // discarded. Without this, a Clang module's contextHash can shift
-  // (for example because ClangImporter injects -D__SWIFT_COMPILER_VERSION
-  // into every Clang invocation), causing the live scan to produce a new
-  // variant of a module already in the loaded cache.
-  static const char *forcedDependencyScanVersion =
-      ::getenv("SWIFT_DEBUG_FORCE_DEPENDENCY_SCAN_VERSION");
-  std::string compilerVersion = forcedDependencyScanVersion
-                                    ? std::string(forcedDependencyScanVersion)
-                                    : version::getSwiftFullVersion();
-
-  auto Code = hash_combine(compilerVersion,
-                           LangOpts.getModuleScanningHashComponents(),
-                           FrontendOpts.getModuleScanningHashComponents(),
-                           ClangImporterOpts.getModuleScanningHashComponents(),
-                           SearchPathOpts.getModuleScanningHashComponents(),
-                           DiagnosticOpts.getModuleScanningHashComponents(),
-                           SILOpts.getModuleScanningHashComponents(),
-                           IRGenOpts.getModuleScanningHashComponents(),
-                           CASOpts.getModuleScanningHashComponents());
-
-  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
-}
-
 const PrimarySpecificPaths &
 CompilerInvocation::getPrimarySpecificPathsForAtMostOnePrimary() const {
   return getFrontendOptions().getPrimarySpecificPathsForAtMostOnePrimary();
@@ -326,6 +298,45 @@ SerializationOptions CompilerInvocation::computeSerializationOptions(
   return serializationOpts;
 }
 
+std::string CompilerInstance::getModuleScanningHash() const {
+  using llvm::hash_combine;
+
+  // The compiler version is folded into the hash so that swapping the
+  // swift-frontend binary forces the serialized scanner cache to be
+  // discarded. Without this, a Clang module's contextHash can shift
+  // (for example because ClangImporter injects -D__SWIFT_COMPILER_VERSION
+  // into every Clang invocation), causing the live scan to produce a new
+  // variant of a module already in the loaded cache.
+  static const char *forcedDependencyScanVersion =
+      ::getenv("SWIFT_DEBUG_FORCE_DEPENDENCY_SCAN_VERSION");
+  std::string compilerVersion = forcedDependencyScanVersion
+                                    ? std::string(forcedDependencyScanVersion)
+                                    : version::getSwiftFullVersion();
+
+  // Include ImplicitModulesValidationKeys to invalidate the serialized scanner
+  // cache when they change.
+  const auto &clangValidationKeys = getASTContext()
+                                        .getClangModuleLoader()
+                                        ->getClangInstance()
+                                        .getHeaderSearchOpts()
+                                        .ImplicitModulesValidationKeys;
+
+  auto Code = hash_combine(
+      compilerVersion,
+      Invocation.getLangOptions().getModuleScanningHashComponents(),
+      Invocation.getFrontendOptions().getModuleScanningHashComponents(),
+      Invocation.getClangImporterOptions().getModuleScanningHashComponents(),
+      Invocation.getSearchPathOptions().getModuleScanningHashComponents(),
+      Invocation.getDiagnosticOptions().getModuleScanningHashComponents(),
+      Invocation.getSILOptions().getModuleScanningHashComponents(),
+      Invocation.getIRGenOptions().getModuleScanningHashComponents(),
+      Invocation.getCASOptions().getModuleScanningHashComponents(),
+      llvm::hash_combine_range(clangValidationKeys.begin(),
+                               clangValidationKeys.end()));
+
+  return llvm::toString(llvm::APInt(64, Code), 36, /*Signed=*/false);
+}
+
 Lowering::TypeConverter &CompilerInstance::getSILTypes() {
   if (auto *tc = TheSILTypes.get())
     return *tc;
@@ -451,7 +462,8 @@ void CompilerInstance::setupStatsReporter() {
       Invoke.getFrontendOptions().TraceStats,
       Invoke.getFrontendOptions().ProfileEvents,
       Invoke.getFrontendOptions().ProfileEntities,
-      Invoke.getFrontendOptions().PrintZeroStats);
+      Invoke.getFrontendOptions().PrintZeroStats,
+      Invoke.getFrontendOptions().IncrementalBuildStats);
   // Hand the stats reporter down to the ASTContext so the rest of the compiler
   // can use it.
   getASTContext().setStatsReporter(Reporter.get());
@@ -988,9 +1000,11 @@ bool CompilerInstance::setUpModuleLoaders() {
   }
 
   // If memory statistics were requested, start tracking per-module materialized
-  // decl counts now, before any significant deserialization occurs.
+  // decl counts now, before any significant deserialization occurs. The
+  // incremental build statistics don't need them: their set has no Clang
+  // memory counters.
   if (FEOpts.CompilerDebuggingOpts.PrintClangStats ||
-      !FEOpts.StatsOutputDir.empty())
+      (!FEOpts.StatsOutputDir.empty() && !FEOpts.IncrementalBuildStats))
     clangImporter->enableMemoryStatistics();
 
   // Configure ModuleInterfaceChecker for the ASTContext.
@@ -1755,7 +1769,8 @@ void CompilerInstance::setMainModule(ModuleDecl *newMod) {
 }
 
 bool CompilerInstance::performParseAndResolveImportsOnly() {
-  FrontendStatsTracer tracer(getStatsReporter(), "parse-and-resolve-imports");
+  FrontendStatsTracer tracer(getStatsReporter(), "parse-and-resolve-imports",
+                             /*IsIncrementalBuildEvent=*/true);
 
   // NOTE: Do not add new logic to this function, use the request evaluator to
   // lazily evaluate instead. Once the below computations are requestified we
@@ -1772,7 +1787,8 @@ bool CompilerInstance::performParseAndResolveImportsOnly() {
 void CompilerInstance::performSema() {
   performParseAndResolveImportsOnly();
 
-  FrontendStatsTracer tracer(getStatsReporter(), "perform-sema");
+  FrontendStatsTracer tracer(getStatsReporter(), "perform-sema",
+                             /*IsIncrementalBuildEvent=*/true);
 
   forEachFileToTypeCheck([&](SourceFile &SF) {
     performTypeChecking(SF);
@@ -1989,7 +2005,8 @@ void CompilerInstance::freeASTContext() {
 static bool performMandatorySILPasses(CompilerInvocation &Invocation,
                                       SILModule *SM) {
   FrontendStatsTracer tracer(SM->getASTContext().Stats,
-                             "SIL-mandatory-passes");
+                             "SIL-mandatory-passes",
+                             /*IsIncrementalBuildEvent=*/true);
   auto Action = Invocation.getFrontendOptions().RequestedAction;
 
   // Don't run diagnostic passes at all when merging modules.
@@ -2020,7 +2037,8 @@ static bool performMandatorySILPasses(CompilerInvocation &Invocation,
 static void performSILOptimizations(CompilerInvocation &Invocation,
                                     SILModule *SM) {
   FrontendStatsTracer tracer(SM->getASTContext().Stats,
-                             "SIL optimization");
+                             "SIL optimization",
+                             /*IsIncrementalBuildEvent=*/true);
   if (Invocation.getFrontendOptions().RequestedAction ==
       FrontendOptions::ActionType::MergeModules ||
       !Invocation.getSILOptions().shouldOptimize()) {
@@ -2057,7 +2075,8 @@ static void countStatsPostSILOpt(UnifiedStatsReporter &Stats,
 
 bool CompilerInstance::performSILProcessing(SILModule *silModule) {
   FrontendStatsTracer tracer(silModule->getASTContext().Stats,
-                             "SIL-processing");
+                             "SIL-processing",
+                             /*IsIncrementalBuildEvent=*/true);
 
   if (performMandatorySILPasses(Invocation, silModule) &&
       !Invocation.getFrontendOptions().AllowModuleWithCompilerErrors)
@@ -2072,7 +2091,8 @@ bool CompilerInstance::performSILProcessing(SILModule *silModule) {
 
   performSILOptimizations(Invocation, silModule);
 
-  if (auto *stats = getStatsReporter())
+  auto *stats = getStatsReporter();
+  if (stats && stats->isCollectingSubsystem("SILModule"))
     countStatsPostSILOpt(*stats, *silModule);
 
   {

@@ -1019,13 +1019,15 @@ static bool usesFeatureNondeinitableTypes(Decl *decl) {
   return suppressesDeinitable(decl);
 }
 
-UNINTERESTING_FEATURE(ModernImportedCArrays)
-UNINTERESTING_FEATURE(ModernImportedCArraysOnly)
+UNINTERESTING_FEATURE(ImportInlineArrays)
+UNINTERESTING_FEATURE(ImportInlineArraysOnly)
 UNINTERESTING_FEATURE(NewMoveChecker)
 
 static bool usesFeatureObjCAttrAllowsCArrays(Decl *decl) {
   return usesFeatureIndirectly(decl, Feature::ObjCAttrAllowsCArrays);
 }
+
+UNINTERESTING_FEATURE(AnyReference)
 
 // ----------------------------------------------------------------------------
 // MARK: - FeatureSet

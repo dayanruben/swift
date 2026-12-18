@@ -332,7 +332,7 @@ public:
   ClangImporter &operator=(const ClangImporter &) = delete;
   ClangImporter &operator=(ClangImporter &&) = delete;
 
-  ~ClangImporter();
+  ~ClangImporter() override;
 
   /// Create a new clang::DependencyCollector customized to
   /// ClangImporter's specific uses.
@@ -1084,6 +1084,16 @@ StringRef getCxxOperatorName(clang::OverloadedOperatorKind op);
 
 /// The overloaded operator named \p name, e.g. "operator==", if any.
 std::optional<clang::OverloadedOperatorKind> getCxxOperatorKind(StringRef name);
+
+/// If \p type is a `Ref<MutableCell<T>>` or a `Ref<Cell<T>>`, or an optional
+/// one, returns `T` and sets \p isConst.
+Type getCellReferent(Type type, bool &isConst);
+
+/// If \p type, a parameter type of an `@implementation` function, spells the
+/// reference or `__single` pointer \p clangType as a `Ref` of a cell, returns
+/// the imported type of that parameter. An optional `Ref` spells a pointer
+/// that may be null.
+Type getCellParameterProjection(Type type, clang::QualType clangType);
 
 /// Enumerate and import all members of the C++ namespace represented by
 /// \p namespaceEnum, invoking \p emit once for each newly imported member.

@@ -731,6 +731,12 @@ public:
   /// Retrieve the type Swift.AnyObject as an existential type.
   CanType getAnyObjectType() const;
 
+  /// Retrieve the type Swift.AnyReference as a constraint.
+  CanType getAnyReferenceConstraint() const;
+
+  /// Retrieve the type Swift.AnyReference as an existential type.
+  CanType getAnyReferenceType() const;
+
 #define KNOWN_SDK_TYPE_DECL(MODULE, NAME, DECL_CLASS, NUM_GENERIC_PARAMS) \
   /** Retrieve the declaration of MODULE.NAME. */ \
   DECL_CLASS *get##NAME##Decl() const; \
@@ -1372,6 +1378,12 @@ public:
   /// dependency of a module that has that same name as its real name, as there
   /// is no efficient way to lazily load a module by ABI name.
   llvm::ArrayRef<ModuleDecl *> getModulesByRealOrABIName(StringRef ModuleName);
+
+  /// Looks up all loaded modules that contain decls with an
+  /// `@_originallyDefinedIn` attribute naming ModuleName as the module they
+  /// were originally defined in.
+  llvm::ArrayRef<ModuleDecl *>
+  getModulesByOriginalModuleName(Identifier ModuleName);
 
   /// Notifies the AST context that a loaded module's ABI name will change.
   void moduleABINameWillChange(ModuleDecl *module, Identifier newName);
