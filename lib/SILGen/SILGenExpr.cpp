@@ -1213,12 +1213,8 @@ SILValue SILGenFunction::emitTemporaryAllocation(SILLocation loc, SILType ty,
       DbgVar = SILDebugVariable(VD->isLet(), 0);
   auto *alloc =
       B.createAllocStack(loc, ty, DbgVar, dynamic, isLexical, isFromVarDecl,
-                         DoesNotUseMoveableValueDebugInfo
-#ifndef NDEBUG
-                         ,
-                         !generateDebugInfo
-#endif
-      );
+                         DoesNotUseMoveableValueDebugInfo,
+                         /*skipVarDeclAssert=*/!generateDebugInfo);
   enterDeallocStackCleanup(alloc);
   return alloc;
 }
@@ -8467,7 +8463,7 @@ void SILGenFunction::emitIgnoredExpr(Expr *E) {
   if (auto *LE = dyn_cast<LoadExpr>(E)) {
     LValue lv = emitLValue(LE->getSubExpr(), SGFAccessKind::IgnoredRead);
 
-    if (LE->getType()->isStructurallyUninhabited()) {
+    if (isStructurallyUninhabited(LE->getType())) {
       // If the lvalue is structurally uninhabited, we emit the load so that
       // DI will see any uses before initialization. It should not be possible
       // to ever really load such a value, so this should result in some sort

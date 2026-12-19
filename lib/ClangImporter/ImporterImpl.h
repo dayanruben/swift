@@ -1055,17 +1055,27 @@ public:
   /// initializer that it returns is a member of \a Struct.
   ConstructorDecl *lookupAndImportClosureInit(StructDecl *Struct);
 
-  /// Synthesize the initializers of \a Struct, imported from a union, that
-  /// each initialize one of its fields, and add them to \a Struct's members.
-  void synthesizeUnionFieldInits(StructDecl *Struct);
+  /// Attempt to synthesize and import the initializers of \a Struct, imported
+  /// from a union, that each initialize one of its fields.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializers that it returns are members of \a Struct.
+  llvm::ArrayRef<ValueDecl *>
+  lookupAndImportUnionFieldInits(StructDecl *Struct);
 
-  /// Synthesize the init() of \a Struct that zero-initializes its storage, if
-  /// it needs one, and add it to \a Struct's members.
-  void synthesizeZeroInit(StructDecl *Struct);
+  /// Attempt to synthesize and import the init() of \a Struct that
+  /// zero-initializes its storage, if it needs one.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportZeroInit(StructDecl *Struct);
 
-  /// Synthesize the memberwise initializer of \a Struct, if it gets one, and
-  /// add it to \a Struct's members.
-  void synthesizeMemberwiseInits(StructDecl *Struct);
+  /// Attempt to synthesize and import the memberwise initializer of \a Struct,
+  /// if it gets one.
+  ///
+  /// This function is idempotent, and if successful, ensures the synthesized
+  /// initializer that it returns is a member of \a Struct.
+  ConstructorDecl *lookupAndImportMemberwiseInit(StructDecl *Struct);
 
   /// Define \a ctor if it is a defaulted or inheriting constructor that Clang
   /// has declared but not defined, so that it can be called from Swift.
@@ -1127,10 +1137,6 @@ public:
           toSmartPtrAndError(toSmartPtr, toSmartPtrError) {
       if (toRawPtr && !isa<FuncDecl>(toRawPtr))
         toRawPtrAndError.setInt(Error::NotAFunction);
-    }
-
-    bool isAnnotated() const {
-      return toSmartPtrAndError.getInt() != Error::Missing;
     }
 
     bool isValidated() const {
@@ -1246,12 +1252,19 @@ public:
     LazyMember<VarDecl> asReference;
     LazyFixedArray<SubscriptDecl> subscripts;
 
-    /// The initializers synthesized for the record that are not imported from
-    /// a C++ constructor.
+    /// The synthesized initializers that come one per C++ constructor (static
+    /// factories of a ClassDecl) or one per field (initializers of a StructDecl
+    /// imported from a union).
     LazyFixedArray<ValueDecl> synthesizedInits;
 
     /// The initializer of a std::function that takes a Swift closure.
     LazyMember<ConstructorDecl> closureInit;
+
+    /// The init() of a struct that zero-initializes its storage.
+    LazyMember<ConstructorDecl> zeroInit;
+
+    /// The memberwise initializer of a struct.
+    LazyMember<ConstructorDecl> memberwiseInit;
 
     RefCountedPtrInfo refCountedPtr;
 
@@ -1777,9 +1790,6 @@ public:
 
   /// Import the given Clang source location into Swift.
   SourceLoc importSourceLoc(clang::SourceLocation loc);
-
-  /// Import the given Clang source range into Swift.
-  SourceRange importSourceRange(clang::SourceRange loc);
 
   /// Import the given Clang preprocessor macro as a Swift value decl.
   ///
@@ -3236,8 +3246,9 @@ enum class RedundantStableView : unsigned {
 };
 
 /// Why SWIFT_STABLE_VIEW on \p decl has no effect: it only affects functions
-/// returning a std::span, a __counted_by pointer or a reference that depends on
-/// a foreign reference type through 'lifetimebound' on 'this' or a parameter.
+/// returning a std::span, a __counted_by pointer, a reference or a __single
+/// pointer that depends on a foreign reference type through 'lifetimebound' on
+/// 'this' or a parameter.
 /// Returns nothing if the annotation is absent or has an effect, and for a
 /// declaration the importer synthesized. In a template instantiation, a result
 /// or source type that depends on a template parameter is not reported, since
@@ -3259,6 +3270,16 @@ inline clang::QualType desugarIfBoundsAttributed(clang::QualType type) {
         break;
     }
   return type;
+}
+
+/// Whether \p type is a `__single` pointer, i.e. one that is either null or
+/// points to a single element. `__terminated_by` and `__counted_by` pointers
+/// are not considered single, even though they may also be spelled `__single`.
+/// The attribute is sugar in attribute-only mode, so it is lost when a
+/// template argument is canonicalized, e.g. in `T *` with `T = int *__single`.
+inline bool isSinglePointerType(clang::QualType type) {
+  return type->isSinglePointerType() && !type->isValueTerminatedType() &&
+         !type->isBoundsAttributedType();
 }
 
 /// Option set enums are sometimes imported as typedefs which assign a name to

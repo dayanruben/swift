@@ -44,7 +44,6 @@
 #include "swift/IRGen/Linking.h"
 #include "swift/Parse/Lexer.h"
 
-#include "SwiftToClangInteropContext.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
@@ -143,11 +142,6 @@ class DeclAndTypePrinter::Implementation
 
   ASTContext &getASTContext() const {
     return owningPrinter.M.getASTContext();
-  }
-
-  // Returns an implementation that prints to the module's prologue.
-  Implementation getModuleProloguePrinter() {
-    return Implementation(owningPrinter.prologueOS, owningPrinter, outputLang);
   }
 
 public:
@@ -1158,7 +1152,7 @@ private:
     }
 
     auto result = methodTy->getResult();
-    if (result->isUninhabited())
+    if (result->isUninhabitedInDefiningModule())
       return getASTContext().TheEmptyTupleType;
 
     return result;
@@ -1532,7 +1526,7 @@ private:
       }
       if (asyncConvention) {
         // Async methods don't have result types to annotate.
-      } else if (methodTy->getResult()->isUninhabited()) {
+      } else if (methodTy->getResult()->isUninhabitedInDefiningModule()) {
         os << " SWIFT_NORETURN";
       } else if (!methodTy->getResult()->isVoid() &&
                  !AFD->getAttrs().hasAttribute<DiscardableResultAttr>()) {
@@ -1602,7 +1596,7 @@ private:
   /// Print C or C++ trailing attributes for a function declaration.
   void printFunctionClangAttributes(FuncDecl *FD, AnyFunctionType *funcTy,
                                     Type resultTy) {
-    if (funcTy->getResult()->isUninhabited()) {
+    if (funcTy->getResult()->isUninhabitedInDefiningModule()) {
       if (funcTy->isThrowing())
         os << " SWIFT_NORETURN_EXCEPT_ERRORS";
       else
@@ -1707,7 +1701,7 @@ private:
       os << " SWIFT_NOEXCEPT";
       // Lowered Never-returning functions *are* considered to return when they
       // throw, so only use SWIFT_NORETURN on non-throwing functions.
-      if (funcTy->getResult()->isUninhabited())
+      if (funcTy->getResult()->isUninhabitedInDefiningModule())
         os << " SWIFT_NORETURN";
     }
     if (!funcABI.useCCallingConvention())
@@ -2009,7 +2003,6 @@ public:
       case PlatformKind::Swift:
         // FIXME: [runtime availability] Figure out how to support this.
         llvm::report_fatal_error("unsupported platform kind");
-        break;
       case PlatformKind::anyAppleOS:
         plat = "anyappleos";
         break;

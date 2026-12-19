@@ -4865,7 +4865,7 @@ void AttributeChecker::visitDiscardableResultAttr(DiscardableResultAttr *attr) {
   if (auto *FD = dyn_cast<FuncDecl>(D)) {
     if (auto result = FD->getResultInterfaceType()) {
       auto resultIsVoid = result->isVoid();
-      if (resultIsVoid || result->isUninhabited()) {
+      if (resultIsVoid || result->isUninhabited(FD)) {
         diagnoseAndRemoveAttr(attr,
                               diag::discardable_result_on_void_never_function,
                               resultIsVoid);
@@ -6846,8 +6846,12 @@ void AttributeChecker::checkBackDeployedAttrs(
     auto availability = AvailabilityContext::forLocation(
         D->getLoc(), D->getInnermostDeclContext());
 
-    // Unavailable decls cannot be back deployed.
-    if (availability.isUnavailableForDomain(Domain)) {
+    // Unavailable decls cannot be back deployed. Skip this check in
+    // swiftinterfaces, though, since the declaration may have been available
+    // in source. For example, `@_spi_available` is printed as
+    // `@available(..., unavailable)` in public swiftinterfaces.
+    if (availability.isUnavailableForDomain(Domain) &&
+        !D->getDeclContext()->isInSwiftinterface()) {
       diagnose(AtLoc, diag::attr_has_no_effect_on_unavailable_decl, Attr, VD,
                Domain.getRemappedDomain(Ctx));
 
@@ -6978,12 +6982,12 @@ Type TypeChecker::checkReferenceOwnershipAttr(VarDecl *var, Type type,
           .fixItRemove(attr->getRange());
       attr->setInvalid();
     }
-    // Foreign reference types cannot be held as weak references, since the
-    // Swift runtime has no way to make the pointer null when the object is
-    // deallocated.
+    // Foreign reference types and their Swift subclasses cannot be held as
+    // weak references, since the Swift runtime has no way to make the pointer
+    // null when the object is deallocated.
     // Unowned references to foreign reference types are supported.
     if (ownershipKind == ReferenceOwnership::Weak &&
-        underlyingClass->isForeignReferenceType()) {
+        underlyingClass->getForeignReferenceSuperclassOrSelf()) {
       Diags
           .diagnose(attr->getLocation(),
                     diag::invalid_ownership_incompatible_foreign_reference_type,

@@ -1052,8 +1052,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
   ClangSyntaxPrinter(FD->getASTContext(), functionSignatureOS).printIdentifier(name);
   functionSignatureOS << '(';
 
-  bool HasParams = false;
-
   if (kind == FunctionSignatureKind::CFunctionProto) {
     // First, verify that the C++ param types are representable.
     for (auto param : *FD->getParameters()) {
@@ -1203,9 +1201,6 @@ ClangRepresentation DeclAndTypeClangFunctionPrinter::printFunctionSignature(
     return false;
   };
   if (params->size()) {
-    if (HasParams)
-      functionSignatureOS << ", ";
-    HasParams = true;
     size_t paramIndex = 1;
     llvm::interleaveComma(
         *params, functionSignatureOS, [&](const ParamDecl *param) {
@@ -1786,7 +1781,8 @@ void DeclAndTypeClangFunctionPrinter::printCxxThunkBody(
       os << "    return swift::Expected<void>(swift::Error(opaqueError));\n";
       os << "#endif\n";
       const auto *funcDecl = dyn_cast<FuncDecl>(FD);
-      if (funcDecl && funcDecl->getResultInterfaceType()->isUninhabited()) {
+      if (funcDecl &&
+          funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule()) {
         os << "  abort();\n";
       } else {
         os << "#ifndef __cpp_exceptions\n";
@@ -1854,7 +1850,7 @@ void DeclAndTypeClangFunctionPrinter::printCxxMethod(
 
   if (funcDecl) {
     if (funcDecl->hasThrows() &&
-        funcDecl->getResultInterfaceType()->isUninhabited())
+        funcDecl->getResultInterfaceType()->isUninhabitedInDefiningModule())
       os << " SWIFT_NORETURN_EXCEPT_ERRORS";
   }
   printCxxReturnsRetainedAttribute(os, resultTy);

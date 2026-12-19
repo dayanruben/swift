@@ -1596,9 +1596,13 @@ public:
   void visitIndexRawPointerInst(IndexRawPointerInst *i);
 
   void visitBeginApplyInst(BeginApplyInst *i);
+  void visitTryBeginApplyInst(TryBeginApplyInst *i) {
+    // TODO: Emit try_begin_apply.
+    llvm_unreachable("try_begin_apply is not supported in IRGen yet");
+  }
   void visitEndApplyInst(EndApplyInst *i);
   void visitAbortApplyInst(AbortApplyInst *i);
-  void visitEndApply(BeginApplyInst *i, EndApplyInst *ei = nullptr);
+  void visitEndApply(CoroutineApplySite i, EndApplyInst *ei = nullptr);
 
   void visitUnreachableInst(UnreachableInst *i);
   void visitBranchInst(BranchInst *i);
@@ -3316,10 +3320,24 @@ void IRGenSILFunction::visitDifferentiabilityWitnessFunctionInst(
 }
 
 void IRGenSILFunction::visitHasSymbolInst(HasSymbolInst *i) {
-  auto fn = IGM.emitHasSymbolFunction(i->getDecl());
-  llvm::CallInst *call = Builder.CreateCall(fn->getFunctionType(), fn, {});
-
+  auto *decl = i->getDecl();
   Explosion e;
+
+  // A declaration that this module links strongly is assumed to be present,
+  // just as SILGen assumes when it folds such a query outside of a fragile
+  // function. A query in a fragile function can still get here, both when the
+  // module that defines the function links the declaration strongly and when
+  // the function is inlined into a client that does. Fold the query instead of
+  // emitting the shared helper function, whose body must not depend on how the
+  // module that emits it links the declaration.
+  if (!decl->isWeakImported(IGM.getSwiftModule())) {
+    e.add(llvm::ConstantInt::getTrue(IGM.getLLVMContext()));
+    setLoweredValue(i, e);
+    return;
+  }
+
+  auto fn = IGM.emitHasSymbolFunction(decl);
+  llvm::CallInst *call = Builder.CreateCall(fn->getFunctionType(), fn, {});
   e.add(call);
   setLoweredValue(i, e);
 }
@@ -5227,12 +5245,12 @@ void IRGenSILFunction::visitAbortApplyInst(AbortApplyInst *i) {
   visitEndApply(i->getBeginApply());
 }
 
-void IRGenSILFunction::visitEndApply(BeginApplyInst *i, EndApplyInst *ei) {
-  const auto &coroutine = getLoweredCoroutine(i->getTokenResult());
+void IRGenSILFunction::visitEndApply(CoroutineApplySite i, EndApplyInst *ei) {
+  const auto &coroutine = getLoweredCoroutine(i.getToken());
   bool isAbort = ei == nullptr;
 
   // Lower the return value in the callee's generic context.
-  auto origCalleeType = i->getOrigCalleeType();
+  auto origCalleeType = i.getOrigCalleeType();
   GenericContextScope scope(IGM, origCalleeType->getInvocationGenericSignature());
 
   auto sig = Signature::forCoroutineContinuation(IGM, origCalleeType);
