@@ -3274,6 +3274,23 @@ namespace {
                                                   Impl.SwiftContext.LangOpts))
           continue;
 
+        // A foreign reference type's fields feed no synthesized initializer,
+        // so leave them (and their types) to member lookup and
+        // loadStorageMembers(). Non-escapable fields still take the eager path
+        // below, which diagnoses them.
+        if (isa<ClassDecl>(result) && decl->hasNameForLinkage()) {
+          const clang::FieldDecl *fd = nullptr;
+          if (auto *field = dyn_cast<clang::FieldDecl>(nd))
+            fd = field;
+          else if (auto *ind = dyn_cast<clang::IndirectFieldDecl>(nd))
+            fd = ind->getAnonField();
+          if (fd && (isNonEscapable || decl->isAnonymousStructOrUnion() ||
+                     !importer::isNonEscapable(Impl.SwiftContext.evaluator,
+                                               fd->getType().getTypePtr(),
+                                               &Impl)))
+            continue;
+        }
+
         Decl *member = Impl.importDecl(nd, getActiveSwiftVersion());
 
         if (auto *field = dyn_cast<clang::FieldDecl>(nd))
@@ -9579,6 +9596,8 @@ void SwiftDeclConverter::importMirroredProtocolMembers(
   }
 }
 
+namespace {
+
 enum MirrorImportComparison {
   // There's no suppression relationship between the methods.
   NoSuppression,
@@ -9589,6 +9608,8 @@ enum MirrorImportComparison {
   // The second method suppresses the first.
   IsSuppressed,
 };
+
+} // end anonymous namespace
 
 /// Should the mirror import of the first method be suppressed in favor
 /// of the second method?  The methods are known to have the same selector
@@ -9662,9 +9683,9 @@ static bool suppressOverriddenMethods(ClangImporter::Implementation &importer,
   return false;
 }
 
-void addCompletionHandlerAttribute(Decl *asyncImport,
-                                   ArrayRef<Decl *> members,
-                                   ASTContext &SwiftContext) {
+static void addCompletionHandlerAttribute(Decl *asyncImport,
+                                          ArrayRef<Decl *> members,
+                                          ASTContext &SwiftContext) {
   auto *asyncFunc = dyn_cast_or_null<AbstractFunctionDecl>(asyncImport);
   // Completion handler functions can be imported as getters, but the decl
   // given back from the import is the property. Grab the underlying getter
@@ -10175,7 +10196,8 @@ bool swift::importer::isMainActorAttr(const clang::SwiftAttrAttr *swiftAttr) {
          swiftAttr->getAttribute() == "@UIActor";
 }
 
-bool swift::importer::isMutabilityAttr(const clang::SwiftAttrAttr *swiftAttr) {
+/// Determines whether the given swift_attr controls mutability
+static bool isMutabilityAttr(const clang::SwiftAttrAttr *swiftAttr) {
   return swiftAttr->getAttribute() == "mutating" ||
          swiftAttr->getAttribute() == "nonmutating";
 }
@@ -12565,6 +12587,8 @@ ClangImporter::getEnumConstantName(const clang::EnumConstantDecl *enumConstant){
 // clang::Decls, is defined here to avoid too much layering violation / circular
 // linkage dependency.
 
+namespace {
+
 struct ClangDeclTraceFormatter : public UnifiedStatsReporter::TraceFormatter {
   void traceName(const void *Entity, raw_ostream &OS) const override {
     if (!Entity)
@@ -12602,6 +12626,8 @@ struct ClangDeclTraceFormatter : public UnifiedStatsReporter::TraceFormatter {
     }
   }
 };
+
+} // end anonymous namespace
 
 static ClangDeclTraceFormatter TF;
 
