@@ -946,7 +946,8 @@ getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs,
                         "-fswift-version-independent-apinotes");
 
-  if (!LangOpts.DisableSafeInteropWrappers)
+  if (!LangOpts.DisableSafeInteropWrappers ||
+      LangOpts.hasFeature(Feature::SafeForeignFunctionImpl))
     invocationArgStrs.push_back("-fexperimental-bounds-safety-attributes");
 
   // Forward sanitizer flags to the Clang importer so C++ code imported by it
@@ -7974,6 +7975,10 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
     doLookup(swiftName);
     if (foreignName)
       doLookup(foreignName);
+    // A safe `@c @implementation` that drops a count has fewer parameters than
+    // the C function it implements, so look that function up by base name too.
+    if (!foreignName && func->isSafeFFImpl())
+      doLookup(swiftName.getBaseName());
   }
 }
 
@@ -8092,37 +8097,12 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
 
   ASTContext &ctx = func->getASTContext();
   auto *importer = static_cast<ClangImporter *>(ctx.getClangModuleLoader());
-  bool safeImplEnabled =
-      ctx.LangOpts.hasFeature(Feature::SafeForeignFunctionImpl);
+  bool isSafeImpl = func->isSafeFFImpl();
 
   for (ValueDecl *result : results) {
     AbstractFunctionDecl *resultFunc = asFunc(result);
     if (!resultFunc)
       continue;
-
-    // Remap _SwiftifyImport wrapper back to clang import.
-    //
-    // Note: isInMacroExpansionFromClangHeader() is guarded to avoid a request
-    // cycle. For a result loaded from a `.swiftmodule`, it might read the
-    // location from a `.swiftsourceinfo` file, which can cause the cycle
-    // described in lookupRelatedFuncs (#95237). The guard checks for a location
-    // without reading the `.swiftsourceinfo`, so it skips such results. That's
-    // fine: each compilation generates its own Swiftify wrappers for the C
-    // declarations it imports, so a result loaded from a .swiftmodule is never
-    // a wrapper.
-    if (safeImplEnabled &&
-        resultFunc->getLoc(/*SerializedOK=*/false).isValid() &&
-        resultFunc->isInMacroExpansionFromClangHeader()) {
-      const GeneratedSourceInfo *GSI = ctx.SourceMgr.getGeneratedSourceInfo(
-          ctx.SourceMgr.findBufferContainingLoc(resultFunc->getLoc()));
-      if (GSI && GSI->macroName == "_SwiftifyImport") {
-        if (auto headerFunc = dyn_cast_or_null<AbstractFunctionDecl>(
-                resultFunc->getMacroExpansionOriginatingDecl())) {
-          resultFunc = headerFunc;
-          result = resultFunc;
-        }
-      }
-    }
 
     // A virtual method of a foreign reference type is imported as a
     // synthesized `__synthesizedVirtualCall_` dynamic-dispatch thunk; it is
@@ -8134,19 +8114,30 @@ findFunctionInterfaceAndImplementation(AbstractFunctionDecl *func) {
     if (named->getCDeclName() != clangName)
       continue;
 
-    if (resultFunc->hasClangNode()) {
-      // The _SwiftifyImport remapping above can map a safe wrapper back to
-      // the same C decl that is also reached directly, so avoid registering it
-      // as a candidate twice. Finding both only happens when the wrapper keeps
-      // the C function's full name, e.g. with a constant count:
-      //   void foo(const int * __counted_by(4) p);
-      // imports as `foo(_ p: UnsafePointer<CInt>)`, and its wrapper is
-      // `foo(_ p: UnsafeBufferPointer<CInt>)`. Both are `foo(_:)`.
-      if (!llvm::is_contained(candidates, result))
-        candidates.push_back(result);
-    } else if (resultFunc->isObjCImplementation() &&
-               (resultFunc->hasSafeInteropSignature() ==
-                func->hasSafeInteropSignature()))
+    // SafeFFImpl: `func` is a safe `@c @implementation`. `lookupRelatedFuncs`
+    // adds to `results` functions using just the basename (i.e. any functions
+    // that match the name regardless of the number of arguments) so we may get
+    // a bunch of unwanted candidates. The code below drops
+    // candidates/impls we aren't interested in.
+    //
+    // We only need to drop functions where the full name differs. E.g.:
+    // `span_sum(_:)` vs `span_sum(_:_:)`.
+    if (isSafeImpl && resultFunc->getName() != func->getName()) {
+      // Only keep candidates that are the C function that `func` safely
+      // implements.
+      if (!resultFunc->hasClangNode())
+        continue;
+      FuncDecl *expected = evaluateOrDefault(
+          ctx.evaluator, ExpectedSafeFFImplDeclRequest{resultFunc}, nullptr);
+      if (expected && expected->getName() != func->getName())
+        continue;
+    }
+
+    if (resultFunc->hasClangNode())
+      candidates.push_back(result);
+    else if (resultFunc->isObjCImplementation() &&
+             (resultFunc->hasSafeInteropSignature() ==
+              func->hasSafeInteropSignature()))
       impls.push_back(result);
   }
 
@@ -8911,7 +8902,7 @@ ClangImporter::instantiateCXXClassTemplate(
 const clang::CXXRecordDecl *
 ClangImporter::instantiateForeignReferenceSubclassShim(
     const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
-    uint64_t swiftFieldsAlign) {
+    uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields) {
   auto &ctx = Impl.SwiftContext;
 
   // Look up `__SwiftSubclassShim` in CxxShim module.
@@ -8926,6 +8917,9 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
       const_cast<clang::ClassTemplateDecl *>(dyn_cast<clang::ClassTemplateDecl>(
           templateResults.front()->getClangDecl()));
 
+  ASSERT(destroySwiftFields && "subclass shim without a DestroyFields thunk");
+  auto destroyFn = const_cast<clang::FunctionDecl *>(destroySwiftFields);
+
   auto &clangCtx = getClangASTContext();
   clang::QualType baseType = clangCtx.getCanonicalTagType(base);
   clang::QualType unsignedLongTy = clangCtx.UnsignedLongTy;
@@ -8939,10 +8933,14 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
         unsignedLongTy);
   };
 
-  // __SwiftSubclassShim<Base, Size, Align>
-  SmallVector<clang::TemplateArgument, 3> shimTemplateArgs = {
+  clang::QualType destroyFnPtrType =
+      clangCtx.getPointerType(destroyFn->getType());
+  clang::TemplateArgument destroyArg(destroyFn, destroyFnPtrType);
+
+  // __SwiftSubclassShim<Base, Size, Align, DestroyFields>
+  SmallVector<clang::TemplateArgument, 4> shimTemplateArgs = {
       clang::TemplateArgument(baseType), integralArg(swiftFieldsSize),
-      integralArg(swiftFieldsAlign)};
+      integralArg(swiftFieldsAlign), destroyArg};
 
   // Find or create the clang specialization. Don't import the type into Swift.
   llvm::FoldingSetInsertToken insertPosition;
@@ -8970,6 +8968,48 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
   }
 
   return spec;
+}
+
+clang::FunctionDecl *
+ClangImporter::getForeignReferenceSubclassDestroyFieldsThunk(StringRef name) {
+  auto &clangCtx = getClangASTContext();
+  auto clangTU = clangCtx.getTranslationUnitDecl();
+  auto &ident = clangCtx.Idents.get(name);
+  clang::DeclarationName declName(&ident);
+
+  // If thunk already exists, return it.
+  for (auto found : clangTU->lookup(declName))
+    if (auto fn = dyn_cast<clang::FunctionDecl>(found))
+      return fn;
+
+  // Declare `extern "C" void <name>(void *) noexcept`.
+  // External linkage is required for it to be usable as a template argument.
+  clang::FunctionProtoType::ExtProtoInfo epi;
+  epi.ExceptionSpec.Type = clang::ExceptionSpecificationType::EST_BasicNoexcept;
+  clang::QualType fnTy =
+      clangCtx.getFunctionType(clangCtx.VoidTy, {clangCtx.VoidPtrTy}, epi);
+
+  auto linkageSpec = clang::LinkageSpecDecl::Create(
+      clangCtx, clangTU, clang::SourceLocation(), clang::SourceLocation(),
+      clang::LinkageSpecLanguageIDs::C, /*HasBraces=*/false);
+  linkageSpec->setImplicit();
+  clangTU->addDecl(linkageSpec);
+
+  auto fn = clang::FunctionDecl::Create(
+      clangCtx, linkageSpec, clang::SourceLocation(), clang::SourceLocation(),
+      declName, fnTy, clangCtx.getTrivialTypeSourceInfo(fnTy),
+      clang::SC_Extern);
+  auto param = clang::ParmVarDecl::Create(
+      clangCtx, fn, clang::SourceLocation(), clang::SourceLocation(),
+      /*Id=*/nullptr, clangCtx.VoidPtrTy,
+      clangCtx.getTrivialTypeSourceInfo(clangCtx.VoidPtrTy), clang::SC_None,
+      /*DefArg=*/nullptr);
+  param->setImplicit();
+  fn->setParams({param});
+  fn->setImplicit();
+  linkageSpec->addDecl(fn);
+
+  return fn;
 }
 
 // On Windows and 32-bit platforms we need to force "Int" to actually be
@@ -11093,17 +11133,26 @@ static const std::vector<std::vector<std::pair<StringRef, StringRef>>>
         {{"returned_as_retained_by_default",
           "SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT"},
          {"returned_as_unretained_by_default",
-          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}}};
+          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}},
+        {{"@Sendable", "SWIFT_UNCHECKED_SENDABLE"},
+         {"~Sendable", "'~Sendable'"}}};
 
 static bool isConditionalAttr(StringRef attrName) {
   return attrName == "escapable_if:" || attrName == "copyable_if:";
+}
+
+/// Whether \p attr spells the annotation \p attrName. Conditional annotations
+/// are followed by their parameters.
+static bool matchesSwiftAttr(StringRef attr, StringRef attrName) {
+  return isConditionalAttr(attrName) ? attr.starts_with(attrName)
+                                     : attr == attrName;
 }
 
 StringRef
 importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
   for (const auto &groupOfAttrs : ConflictingSwiftAttrs)
     for (auto [attrName, annotationName] : groupOfAttrs)
-      if (attr->getAttribute().starts_with(attrName))
+      if (matchesSwiftAttr(attr->getAttribute(), attrName))
         return annotationName;
 
   return attr->getAttribute();
@@ -11113,7 +11162,7 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
 static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
                                unsigned group) {
   return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
-    return attr->getAttribute().starts_with(attrAndName.first);
+    return matchesSwiftAttr(attr->getAttribute(), attrAndName.first);
   });
 }
 
@@ -11133,7 +11182,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
     unsigned count = 0;
     for (auto [attrName, annotationName] : groupOfAttrs) {
       for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-        if (swiftAttr->getAttribute().starts_with(attrName)) {
+        if (matchesSwiftAttr(swiftAttr->getAttribute(), attrName)) {
           found[annotationName].push_back(swiftAttr);
           count += 1;
 

@@ -2725,12 +2725,8 @@ void CallArgRewriter::rewriteIndirectArgument(Operand *operand) {
     }
   }
   // Allocate temporary storage for a loadable operand.
-  // The call location may be a VarDecl (e.g. a default-argument generator),
-  // but this buffer is a compiler temporary, not that variable's storage.
-  AllocStackInst *allocInst = argBuilder.createAllocStack(
-      callLoc, argValue->getType(), {}, DoesNotHaveDynamicLifetime,
-      IsNotLexical, IsNotFromVarDecl, DoesNotUseMoveableValueDebugInfo,
-      /* skipVarDeclAssert = */ true);
+  AllocStackInst *allocInst =
+      argBuilder.createAllocStack(callLoc, argValue->getType());
   if (apply.getCaptureConvention(*operand).isOwnedConventionInCaller()) {
     argBuilder.createTrivialStoreOr(apply.getLoc(), argValue, allocInst,
                                     StoreOwnershipQualifier::Init);
@@ -3118,12 +3114,7 @@ SILValue ApplyRewriter::materializeIndirectOutputAddress(ApplyOutput kind,
     return storage.storageAddress;
   }
   // Allocate temporary call-site storage for an unused or loadable result.
-  // The call location may be a VarDecl (e.g. a default-argument generator),
-  // but this buffer is a compiler temporary, not that variable's storage.
-  auto *allocInst = argBuilder.createAllocStack(
-      callLoc, argTy, {}, DoesNotHaveDynamicLifetime, IsNotLexical,
-      IsNotFromVarDecl, DoesNotUseMoveableValueDebugInfo,
-      /* skipVarDeclAssert = */ true);
+  auto *allocInst = argBuilder.createAllocStack(callLoc, argTy);
 
   // Instead of using resultBuilder, insert dealloc immediately after the call
   // for stack discipline across loadable indirect results.
@@ -3904,8 +3895,13 @@ void ReturnRewriter::rewriteReturn(ReturnInst *returnInst) {
   } else if (newDirectResults.size() == 1) {
     newReturnVal = newDirectResults[0];
   } else {
+    // The lowered function's result type is expressed in terms of interface
+    // types. The tuple is an instruction in the body, so give it a contextual
+    // type matching its operands.
     newReturnVal = returnBuilder.createTuple(
-        pass.genLoc(), pass.loweredFnConv.getSILResultType(typeCtx),
+        pass.genLoc(),
+        pass.function->mapTypeIntoEnvironment(
+            pass.loweredFnConv.getSILResultType(typeCtx)),
         newDirectResults);
   }
   // Rewrite the returned value.
